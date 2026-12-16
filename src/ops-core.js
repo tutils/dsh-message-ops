@@ -1119,6 +1119,8 @@ export {
   _setWebAuthSecret,
   _resetWebAuth,
   webAuthGate,
+  hasDesktopSession,
+  isDesktopShellRequest,
 } from './auth.js'
 
 // ---------------------------------------------------------------------------

@@ -228,6 +228,66 @@ export function _resetWebAuth() {
   __webAuthWarned = false
 }
 
+// ---------------------------------------------------------------------------
+// 0.77.5 · 桌面端（`dsh-app://`）私有凭证：不再被误杀成 401
+// ---------------------------------------------------------------------------
+// 宿主侧实况（DSH Desktop 0.3.x，`app.asar` 的 `lib/main.js`）：
+//   桌面窗口从 `dsh-app://app` 载入，页面里的 `/api/*` 由 Electron 主进程
+//   `protocol.handle` → `forwardWebRequest(request, host, cookie)` 代理转发；
+//   转发时**删掉** `host` / `origin` / `cookie` / `sec-fetch-site`，再写入
+//   `cookie: dsh-desktop-session=<43 字符 base64url>`（`readyCookie()` 的返回值）。
+//   桌面页面的 cookie 罐里**没有**浏览器登录才铸的 `dsh-auth-*`。
+// 后果：只认 `dsh-auth-*` 的镜像校验对桌面端恒 401 → 行表拉不到 → 用户消息块
+//   没有 `data-mops-seq` → 点「撤销」只会报「在日志里定位不到这条消息的 seq」。
+// 为什么认这枚载体标记是安全的（不是把边界让掉）：
+//   1. 插件路由挂在宿主的 `/api` 上，**分发前**已过宿主自己的
+//      `connection.admit`（凭证 verifier 含 `DesktopAuthentication`）：伪造或缺失
+//      凭证在那一层就是纯文本 401，根本到不了本函数（真机实测：伪造
+//      `dsh-desktop-session` 打到 `/api/message-ops/prefs` 得到宿主文本
+//      `unauthorized`，而不是插件的 JSON 围栏文案）。
+//   2. 这里只做**形状**校验 + 「不是跨站请求」：浏览器 cookie 校验原样保留，
+//      无凭证仍是 401，非桌面路径的行为一字未改。
+// ---------------------------------------------------------------------------
+
+/** 桌面壳注入的私有凭证 cookie 名（Shell ↔ Host 的固定约定）。 */
+const DESKTOP_SESSION_COOKIE = 'dsh-desktop-session'
+/** 32 字节凭证的 base64url 拼写（无填充，恰 43 字符）。 */
+const DESKTOP_SESSION_VALUE = /^[A-Za-z0-9_-]{43}$/u
+/** 桌面壳页面的 origin（转发时会被删掉，但出现时只可能是壳自己）。 */
+const DESKTOP_SHELL_ORIGIN = 'dsh-app://app'
+
+/**
+ * 请求是否携带宿主桌面私有凭证（只校验载体形状，不做密码学校验）。
+ * @param {object} req http 请求
+ * @returns {boolean} 是否带形状合法的 `dsh-desktop-session`
+ */
+export function hasDesktopSession(req) {
+  const raw = headerOf(req && req.headers, 'cookie')
+  if (typeof raw !== 'string' || raw === '') return false
+  for (const segment of raw.split(';')) {
+    const at = segment.indexOf('=')
+    if (at === -1 || segment.slice(0, at).trim() !== DESKTOP_SESSION_COOKIE) continue
+    return DESKTOP_SESSION_VALUE.test(segment.slice(at + 1).trim())
+  }
+  return false
+}
+
+/**
+ * 请求是否「像」是桌面壳的代理转发：带桌面凭证 + 不是跨站来源。
+ *
+ * 只在桌面壳这条路上放行；浏览器 / 无凭证请求仍走下面的 cookie 校验。
+ * @param {object} req http 请求
+ * @returns {boolean} 是否按桌面端凭证放行
+ */
+export function isDesktopShellRequest(req) {
+  if (!hasDesktopSession(req)) return false
+  if (headerOf(req && req.headers, 'sec-fetch-site') === 'cross-site') return false
+  const origin = headerOf(req && req.headers, 'origin')
+  // 转发会删 Origin；若出现，只可能是壳自己的 origin（其它来源一律不放行）。
+  if (origin !== undefined && origin !== '' && origin !== DESKTOP_SHELL_ORIGIN) return false
+  return true
+}
+
 /**
  * 围栏的鉴权半段：取活跃 secret（含单飞探测与 10s 失败 memo）。
  * secret 存在但请求未携有效 cookie → false（路由层回 401）；
@@ -236,6 +296,9 @@ export function _resetWebAuth() {
  * @param {object} req http 请求
  */
 export async function webAuthGate(ctx, req) {
+  // 桌面端（`dsh-app://`）：宿主已在分发前验过私有凭证，这里只认载体 + 非跨站。
+  // 详见上方 0.77.5 注释；浏览器 / 无凭证路径不受影响。
+  if (isDesktopShellRequest(req)) return true
   if (__webAuthSecret !== null) {
     return browserAuthPayload(req, __webAuthSecret) !== undefined
   }

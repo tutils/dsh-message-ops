@@ -1,7 +1,15 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { createHash, createHmac } from 'node:crypto'
-import { webAuthGate, browserAuthPayload, loadBrowserAuthSecret, _resetWebAuth, _setWebAuthSecret } from '../src/ops-core.js'
+import {
+  webAuthGate,
+  browserAuthPayload,
+  loadBrowserAuthSecret,
+  _resetWebAuth,
+  _setWebAuthSecret,
+  hasDesktopSession,
+  isDesktopShellRequest,
+} from '../src/ops-core.js'
 
 const req = { headers: { host: 'example.test' } }
 
@@ -74,4 +82,35 @@ test('loadBrowserAuthSecret：按宿主 credentials 记录格式读取 32 字节
   const invalid = { modifyRecord: async () => ({ kind: 'grant', payload: { version: 2, secret: encoded } }) }
   assert.equal(await loadBrowserAuthSecret(invalid), null)
   assert.equal(await loadBrowserAuthSecret({ modifyRecord: async () => ({ kind: 'grant', payload: { version: 1, secret: 'x' } }) }), null)
+})
+
+// ---------------------------------------------------------------------------
+// 0.77.5 · 桌面端（`dsh-app://`）私有凭证
+// ---------------------------------------------------------------------------
+const desktopHeaders = (value = 'A'.repeat(43)) => ({ host: '127.0.0.1:5243', cookie: `dsh-desktop-session=${value}` })
+
+test('webAuthGate：桌面壳代理请求放行，同一 fail-closed 宿主下的无凭证请求仍 401', async () => {
+  _resetWebAuth()
+  const ctx = { get: (name) => name === 'credentials' ? { modifyRecord: async () => undefined } : undefined }
+  assert.equal(await webAuthGate(ctx, { headers: { host: '127.0.0.1:5243' } }), false)
+  assert.equal(await webAuthGate(ctx, { headers: desktopHeaders() }), true, '桌面凭证必须绕过 10s 负缓存')
+})
+
+test('webAuthGate：桌面凭证形状不对 / 跨站来源一律不放行，壳自己的 origin 放行', async () => {
+  _resetWebAuth()
+  _setWebAuthSecret(Buffer.alloc(32, 5))
+  const ctx = { get: () => undefined }
+  assert.equal(await webAuthGate(ctx, { headers: desktopHeaders('short') }), false, '长度不对')
+  assert.equal(await webAuthGate(ctx, { headers: { ...desktopHeaders(), 'sec-fetch-site': 'cross-site' } }), false, '跨站')
+  assert.equal(await webAuthGate(ctx, { headers: { ...desktopHeaders(), origin: 'https://evil.example' } }), false, '外部 origin')
+  assert.equal(await webAuthGate(ctx, { headers: { ...desktopHeaders(), origin: 'dsh-app://app' } }), true, '壳 origin')
+})
+
+test('hasDesktopSession / isDesktopShellRequest：只认形状合法的载体标记', () => {
+  assert.equal(hasDesktopSession({ headers: { cookie: `a=b; dsh-desktop-session=${'z'.repeat(43)}` } }), true)
+  assert.equal(hasDesktopSession({ headers: {} }), false)
+  assert.equal(hasDesktopSession({ headers: { cookie: `dsh-desktop-session=${'z'.repeat(42)}` } }), false)
+  assert.equal(hasDesktopSession({ headers: { cookie: `dsh-desktop-session=${'z'.repeat(44)}` } }), false)
+  assert.equal(isDesktopShellRequest({ headers: { cookie: `dsh-desktop-session=${'z'.repeat(43)}; x=y` } }), true)
+  assert.equal(isDesktopShellRequest({ headers: { cookie: 'other=1' } }), false)
 })

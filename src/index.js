@@ -58,6 +58,7 @@ import {
   supersededMarkers,
   isJsonContentType,
   webAuthGate,
+  isDesktopShellRequest,
 } from './ops-core.js'
 import { captureServices, serviceOf, resetCapturedServicesForTests } from './host-services.js'
 import { applyDerivedBatch, derivedTextsOf, NotIncrementalError } from './derived-incremental.js'
@@ -293,6 +294,12 @@ async function fence(targetCtx, req, res) {
     if (!admitFailed) {
       if (admission && admission.rejection !== undefined && admission.rejection !== null) {
         const status = typeof admission.rejection === 'number' ? admission.rejection : 403
+        // 0.77.5 · 桌面端：宿主的凭证 verifier（`DesktopAuthentication`）只在宿主自己的
+        // fiber 里可用；本插件 fiber 调 `admit` 时可能拿不到 `connection.authentication`
+        // 而被误判成 401。桌面壳转发带的是 `dsh-desktop-session`，它的真伪已在宿主
+        // **分发前**验过（伪造/缺失在那一层就被挡掉，见 auth.js 上方注释），所以这里
+        // 放行，避免「桌面端整站 401 → 撤销永远定位不到 seq」。
+        if (status === 401 && isDesktopShellRequest(req)) return true
         sendJson(res, status, { ok: false, error: status === 401 ? 'unauthorized' : 'untrusted request origin (host connection rejected)' })
         return false
       }
@@ -308,6 +315,8 @@ async function fence(targetCtx, req, res) {
     }
     if (rejection !== undefined && rejection !== null && rejection !== false) {
       const status = typeof rejection === 'number' ? rejection : 403
+      // 0.77.5 · 老宿主的同一处理：桌面壳凭证由宿主裁决，见上面 admit 分支的注释。
+      if (status === 401 && isDesktopShellRequest(req)) return true
       sendJson(res, status, { ok: false, error: status === 401 ? 'unauthorized' : 'untrusted request origin (host connection rejected)' })
       return false
     }

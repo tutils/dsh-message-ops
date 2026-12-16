@@ -9,7 +9,7 @@ DSH web 插件：**消息回滚 + 删除 + 恢复**。只补 dsh 官方**没有*
 **一条命令装好；全新安装 DSH 0.3.0-rc.1 实测热加载；从 ≤0.76 升级需重启一次（见下）。** 复制这一行到终端（`--profile` 按实际填：Web 端 `web`，桌面端 `desktop`）：
 
 ```sh
-dsh plugin --profile web add @240xu/dsh-message-ops@0.77.4
+dsh plugin --profile web add @240xu/dsh-message-ops@0.77.5
 ```
 
 装完先刷新页面；若设置页或 `/api/message-ops/session/trash` 仍未出现，再重启 DSH 进程
@@ -50,12 +50,16 @@ dsh --profile web --dump-config | grep "^# ==" | grep -i message-ops
 
 ## 版本要点
 
-> **最新版本 0.77.4**：代码级合并；一个 npm 包安装全部入口（消息操作 + 会话管理 + 侧栏删除）；
+> **最新版本 0.77.5**：**桌面端（`dsh-app://`）撤销修复** —— 桌面窗口的
+> `/api/message-ops/*` 不再被插件自己的浏览器 cookie 围栏误判 401（此前表现为点
+> 「撤销」恒报「在日志里定位不到这条消息的 seq」）；一个 npm 包安装全部入口
+> （消息操作 + 会话管理 + 侧栏删除）；
 > 回撤后失败回合、动作栏和「已注入上下文」不残留。修复见
 > [验证报告](docs/verification/2026-12-10-0.75.3-revert-turn-chrome.md)。
 > 兼容 **DSH 0.2.2-rc.5 / 0.2.3-alpha.x / 0.3.0-alpha.1 / 0.3.0-rc.1**，已在四线上实测，
-> 见 [跨版本兼容性报告](docs/verification/2026-12-12-0.2.2-rc.5-compat.md)。
-> 版本摘要按版本倒序 → [0.77.4](#0774-变更摘要) · [0.77.3](#0773-变更摘要) · [0.77.1](#0771-变更摘要) · [0.77.0](#0770-变更摘要) · [0.76.1](#0761-变更摘要) · [0.76.0](#0760-变更摘要) · [0.75.5](#0755-变更摘要) · [0.75.4](#0754-变更摘要) · [0.75.3](#0753-变更摘要)。
+> 见 [跨版本兼容性报告](docs/verification/2026-12-12-0.2.2-rc.5-compat.md)；
+> 0.77.5 另在 **0.3.0-rc.2 Desktop** 上做了修复验证。
+> 版本摘要按版本倒序 → [0.77.5](#0775-变更摘要) · [0.77.4](#0774-变更摘要) · [0.77.3](#0773-变更摘要) · [0.77.1](#0771-变更摘要) · [0.77.0](#0770-变更摘要) · [0.76.1](#0761-变更摘要) · [0.76.0](#0760-变更摘要) · [0.75.5](#0755-变更摘要) · [0.75.4](#0754-变更摘要) · [0.75.3](#0753-变更摘要)。
 >
 > **0.9.0 是破坏性变更**：移除了本插件的**磁盘分支实现**与 **Markdown 导出**。
 > 两者 dsh 官方都已有（`session/fork` 与 `/api/session.export`），详见下方「为什么不重复造轮子」。
@@ -194,7 +198,7 @@ zstd 压缩走 `zlib.zstdCompressSync`，需 **Node ≥ 23.5**，Termux 与 Wind
 
 ```sh
 # 正确：--profile 必须写在子命令 add 之前；推荐写确切版本
-dsh plugin --profile web add @240xu/dsh-message-ops@0.77.4
+dsh plugin --profile web add @240xu/dsh-message-ops@0.77.5
 
 # Windows / 本地目录：用绝对路径（dsh 会写成 link:；不要沿用 npm 留下的 file: 写法）
 dsh plugin --profile web add C:/path/to/dsh-message-ops
@@ -268,7 +272,7 @@ dsh plugin --profile web install
 
 # 5) 已装过的包必须先 remove 再 add —— install 和重复 add 都不会把它加回 bundles
 dsh plugin --profile web remove @240xu/dsh-message-ops
-dsh plugin --profile web add @240xu/dsh-message-ops@0.77.4
+dsh plugin --profile web add @240xu/dsh-message-ops@0.77.5
 ```
 
 **第 5 步不能省。** 实测 `dsh plugin install` 之后 bundles 仍是
@@ -294,6 +298,14 @@ dsh plugin --profile web add @240xu/dsh-message-ops@0.77.4
 - 插件 GET 与宿主 `/api` 同条件校验 BrowserAuth cookie；有 `credentials` 服务但
   `client-connection/browser-session` 记录不可读时 401 fail-closed，无该服务的老宿主
   保留旧围栏。
+- **桌面端（`dsh-app://`）私有凭证（0.77.5）**：DSH Desktop 的窗口不从 http 源载入，
+  页面里的 `/api/*` 由 Electron 主进程代理转发，头部被改写成
+  `cookie: dsh-desktop-session=<43 字符 base64url>` —— 桌面页面的 cookie 罐里没有
+  浏览器登录才铸的 `dsh-auth-*`。围栏因此增加一条**桌面壳**放行分支：凭证形状合法
+  （恰 43 字符 base64url）+ 不是跨站请求 + `Origin` 为空或 `dsh-app://app`。
+  它不承担真伪判定：插件路由挂在宿主 `/api` 上，**分发前**已过宿主的
+  `connection.admit`（凭证 verifier 含 `DesktopAuthentication`），伪造或缺失凭证
+  在那一层就是纯文本 401，到不了插件。浏览器 cookie 校验与「无凭证 401」一字未改。
 - **反代 / 非回环入口（0.61.0 起不再拦截）**：围栏仍优先复用宿主判定
   （`connection.admit`）；当宿主没把该判定暴露给插件 fiber 时（0.2.3 服务隔离），
   **来源校验整体移除** —— 任何 Host / `Origin` 都不再 403，来源信任交还宿主
@@ -2329,6 +2341,31 @@ Node 22/24 上跑 20k 事件档并设 200ms 宽松上限（本地 revert 批 1.5
 | `exposeAgentTool` | `false` | 是否向模型注册 `message_ops` 工具（默认关闭） |
 | `exposeSessionDeleteTool` | `false` | 是否向模型注册 `workbench_session_delete` 工具（0.77.1 起；默认关闭） |
 | `stageCommitDelayMs` | 10000 | 待提交回撤的**自动提交**延迟（0–120000；**0 = 不自动提交**，只靠「立即提交」按钮与发消息前的 `agent/pre-step`） |
+
+## 0.77.5 变更摘要
+
+- **修复：桌面端（`dsh-app://`）点「撤销」恒报「在日志里定位不到这条消息的 seq」。**
+  DSH Desktop 的窗口从 `dsh-app://app` 载入，页面里的 `/api/*` 由 Electron 主进程
+  代理转发：`host` / `origin` / `cookie` / `sec-fetch-site` 被删掉，改写为
+  `cookie: dsh-desktop-session=<43 字符 base64url>`。桌面页面的 cookie 罐里**没有**
+  浏览器登录才铸的 `dsh-auth-*`，于是只认浏览器 cookie 的围栏对桌面端恒 401 →
+  行表拉不到 → 用户消息块拿不到 `data-mops-seq` → 撤销按钮每次都走「定位不到 seq」
+  这条错误分支（宿主 `/api` 与日志本身都是好的）。
+- 修法（两处，均不改浏览器/无凭证路径）：
+  - `webAuthGate()` 增桌面壳分支：凭证形状合法 + 非跨站 + `Origin` 为空或
+    `dsh-app://app`；
+  - `fence()` 在宿主 `admit` / `requestRejection` 返回 401 且请求来自桌面壳时放行
+    （宿主 verifier 在插件 fiber 里可能因 `inject` 隔离被误判）。
+  真伪仍由宿主在**分发前**裁决：伪造或缺失凭证在那一层就是纯文本 401，到不了插件
+  （真机复核：伪造 `dsh-desktop-session` 打 `/api/message-ops/prefs` 得到宿主文本
+  `unauthorized`，不是插件 JSON）。
+- 回归：`test/web-auth-gate.test.js` 新增 3 条用例（桌面壳放行 / 跨站、坏形状、
+  外部 origin 拒绝 / 壳 origin 放行）；无凭证请求仍是 401，`fail-closed` 负缓存不被绕过。
+- 生效方式：宿主侧改动不支持热加载（HMR 默认忽略 `**/node_modules`），升级后需重启
+  DSH 一次；客户端在重载后自动跟随。
+- 复盘要点：这类"每次必失败"的撤销报错，先看**请求有没有到插件**（宿主 401 是纯文本、
+  插件 401 是 JSON），再看响应体里有没有行表；`mops-diag-v1` / `mops-http-v1` 之类的
+  取证只看 cookie **名**，不落凭证值。
 
 ## 0.77.4 变更摘要
 
