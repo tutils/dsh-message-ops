@@ -7,12 +7,13 @@
  * 文案给出实际大小、上限、以及放宽方式。
  */
 import test from 'node:test'
+import { makeTempDir } from './_tmp.js'
 import assert from 'node:assert/strict'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 
-const home = fs.mkdtempSync(path.join(os.tmpdir(), 'mops-maxlog-'))
+const home = makeTempDir('mops-maxlog-')
 process.env.DSH_HOME = home
 const { encodeSessionFile } = await import('../src/session-file.js')
 const { _internals, validateConfig } = await import('../src/index.js')
@@ -50,6 +51,7 @@ test('超过上限时立刻 413，文案给出实际大小/上限/放宽方式�
   // 把上限压到小于该文件 → 必须拒绝
   _internals.setMaxLogBytes(1) // 绕过 validateConfig 的下限，直接测闸本身
   const ctx = { get: () => undefined }
+  const startedCpu = process.cpuUsage()
   const started = Date.now()
   await assert.rejects(
     () => _internals.opsList(ctx, SID),
@@ -62,8 +64,11 @@ test('超过上限时立刻 413，文案给出实际大小/上限/放宽方式�
     },
   )
   const ms = Date.now() - started
-  // 闸在 stat 之后立刻生效：必须在读盘之前返回（真读要 20ms+ 且这里是单帧小文件）。
-  assert.ok(ms < 500, `闸必须早于读盘生效，实际 ${ms}ms`)
+  const cpu = process.cpuUsage(startedCpu)
+  const cpuMs = (cpu.user + cpu.system) / 1000
+  // 闸在 stat 之后立刻生效：必须在不展开读盘/重活的情况下返回。
+  // CPU 时间不受高负载调度延迟影响；墙钟上限只作挂死兜底。
+  assert.ok(cpuMs < 500 && ms < 5000, `闸必须早于读盘生效，实际 CPU ${cpuMs.toFixed(0)}ms / 墙钟 ${ms}ms`)
   assert.ok(size > 0)
 })
 

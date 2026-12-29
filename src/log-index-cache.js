@@ -62,14 +62,33 @@
  */
 
 import fs from 'node:fs'
-import { zstdDecompressSync } from 'node:zlib'
-import { OpsError, readReplaceOp, scanZstdFrames } from './session-file.js'
-import { diskSurfaceNodes, planNoticeWindow } from './ops-core.js'
+import {
+  OpsError,
+  expandEditSourceSeqs,
+  chargeForwardShadowRange,
+  MAX_TOTAL_SOURCE_EXPANSION,
+  readReplaceOp,
+  scanZstdFrames,
+  looksLikeEditMarker,
+  decompressFrame,
+} from './session-file.js'
+import { foldSurfaceNodes, planNoticeWindow } from './ops-core.js'
 
 /** 单条索引的字节上限（types + nodes + replaces + header）。 */
 export const LOG_INDEX_MAX_BYTES = 1024 * 1024
 /** 索引条目总数上限（LRU 淘汰）。 */
 export const LOG_INDEX_MAX_ENTRIES = 16
+/** 测试可调：索引增量解压的共享安全上限（默认跟随 session-file 的全局上限）。 */
+let __frameDecompressLimitsForTests = null
+
+/**
+ * 测试开关：覆盖索引增量解压的安全上限（传 null 恢复默认）。
+ * @param {{minBytes?: number, maxBytes?: number, ratio?: number}|null} limits 上限覆盖
+ * @returns {void}
+ */
+export function setLogIndexFrameDecompressLimitsForTests(limits) {
+  __frameDecompressLimitsForTests = limits && typeof limits === 'object' ? limits : null
+}
 /** 前缀指纹窗口（字节）：文件首 64B 与「已缓存尾部 64B」各比一次。 */
 export const LOG_INDEX_PREFIX_BYTES = 64
 
@@ -219,11 +238,13 @@ function applyWindowStep(state, event) {
   if (Number.isSafeInteger(data && data.turn) && data.turn > state.maxTurn) state.maxTurn = data.turn
   switch (event.type) {
     case 'turn/start':
-      state.openTurn = (data && data.turn) ?? null
+      // 与生产 planNoticeWindow 的 `d?.turn ?? null` 单点同判：data 为 falsy 非对象
+      // （0/false/空串）时 `data && data.turn` 会把原值当成 turn，导致索引窗口偏离全量。
+      state.openTurn = data?.turn ?? null
       state.openStep = null
       break
     case 'step/start':
-      state.openStep = (data && data.step) ?? null
+      state.openStep = data?.step ?? null
       break
     case 'step/end':
       state.openStep = null
@@ -258,8 +279,9 @@ function isNullishOrSafeInt(value) {
 function sameWindow(window, real) {
   if (!real || typeof real !== 'object') return false
   if (real.synthetic === true) {
-    // 合成分支要求「turn/step 至少一个为 null」，且合成 turn 恰好是 maxTurn+1。
-    if (window.openTurn !== null && window.openStep !== null) return false
+    // 合成分支要求 turn 关闭（生产 planNoticeWindow 仅在 turn===null 时合成）；
+    // 合成 turn 恰好是 maxTurn+1。
+    if (window.openTurn !== null) return false
     return window.maxTurn === real.turn - 1 && real.step === 1
   }
   return window.openTurn === real.turn && window.openStep === real.step
@@ -297,7 +319,13 @@ function decodeAppendedEvents(bytes) {
   for (const frame of scanned.frames) {
     let text
     try {
-      text = zstdDecompressSync(bytes.subarray(frame.start, frame.end)).toString('utf8')
+      // 索引只是优化：任何解压失败（含超出共享安全上限）都放弃增量、退回全量读。
+      // 索引路径不接受「高压缩比二次 JSONL 展开」，避免在写路径无界解压；全量读会按
+      // session-file 的统一规则再判定合法大帧。
+      text = decompressFrame(bytes.subarray(frame.start, frame.end), {
+        ...( __frameDecompressLimitsForTests || {}),
+        allowJsonlRetry: false,
+      }).toString('utf8')
     } catch {
       return null
     }
@@ -337,6 +365,9 @@ function mergeEntry(entry, events, stat) {
     openStep: entry.window.openStep,
     maxTurn: entry.window.maxTurn,
   }
+  const baseUsed = Number.isSafeInteger(entry.expansionUsed) && entry.expansionUsed >= 0 ? entry.expansionUsed : NaN
+  if (!Number.isSafeInteger(baseUsed) || baseUsed > MAX_TOTAL_SOURCE_EXPANSION) return null
+  const expansionBudget = { used: baseUsed }
   for (let i = 0; i < extra; i += 1) {
     const event = events[i]
     const seq = entry.count + i
@@ -348,7 +379,23 @@ function mergeEntry(entry, events, stat) {
     // 替换区间对**所有**类型都要记（任何类型都可能是被规划的 target），
     // 但 foldSurfaceNodes 只在 surface 类型上折叠 —— 两件事分开。
     const range = readReplaceOp(event)
-    if (range) replaces.set(seq, { startSeq: range.startSeq, endSeq: range.endSeq })
+    let credential = null
+    if (range) {
+      replaces.set(seq, { startSeq: range.startSeq, endSeq: range.endSeq, edit: looksLikeEditMarker(event) })
+      if (range.startSeq <= range.endSeq) {
+        try {
+          chargeForwardShadowRange(range.startSeq, range.endSeq, expansionBudget)
+        } catch {
+          return null
+        }
+      } else {
+        try {
+          credential = expandEditSourceSeqs(event.sourceEventSeqs, expansionBudget)
+        } catch {
+          return null
+        }
+      }
+    }
     if (!SURFACE_CODES.has(code)) continue
     if (!range) {
       nodes.push(seq)
@@ -365,8 +412,8 @@ function mergeEntry(entry, events, stat) {
     if (range.startSeq <= range.endSeq) {
       kept = nodes.filter(q => q < range.startSeq || q > range.endSeq)
     } else {
-      const source = Array.isArray(event.sourceEventSeqs) ? event.sourceEventSeqs : []
-      const removed = new Set(source.filter(q => Number.isSafeInteger(q)))
+      const removed = new Set()
+      for (const s of credential || []) if (s < event.seq) removed.add(s)
       kept = nodes.filter(q => !removed.has(q))
     }
     kept.push(seq)
@@ -388,6 +435,7 @@ function mergeEntry(entry, events, stat) {
     nodes,
     replaces,
     window,
+    expansionUsed: expansionBudget.used,
     count,
   }
 }
@@ -422,7 +470,7 @@ export function buildEntry({ stat, header, events, window: plannedWindow = null 
     types[i] = codeOf(event.type)
     applyWindowStep(state, event)
     const range = readReplaceOp(event)
-    if (range) replaces.set(i, { startSeq: range.startSeq, endSeq: range.endSeq })
+    if (range) replaces.set(i, { startSeq: range.startSeq, endSeq: range.endSeq, edit: looksLikeEditMarker(event) })
   }
   if (!isNullishOrSafeInt(state.openTurn) || !isNullishOrSafeInt(state.openStep)) return null
   const window = { openTurn: state.openTurn ?? null, openStep: state.openStep ?? null, maxTurn: state.maxTurn }
@@ -438,13 +486,16 @@ export function buildEntry({ stat, header, events, window: plannedWindow = null 
   }
   if (!sameWindow(window, realWindow)) return null
   // surface 节点表直接取生产折叠实现（不重写 foldSurfaceNodes）。
-  let nodes
+  let folded
   try {
-    nodes = diskSurfaceNodes(events)
+    folded = foldSurfaceNodes(events)
   } catch {
     return null
   }
+  const nodes = folded && folded.nodes
   if (!Array.isArray(nodes)) return null
+  const expansionUsed = folded && folded.expansionUsed
+  if (!Number.isSafeInteger(expansionUsed) || expansionUsed < 0 || expansionUsed > MAX_TOTAL_SOURCE_EXPANSION) return null
   const entry = {
     logPath: null,
     dev: stat.dev,
@@ -459,10 +510,12 @@ export function buildEntry({ stat, header, events, window: plannedWindow = null 
     nodes,
     replaces,
     window,
+    expansionUsed,
     count,
     bytes: 0,
   }
   entry.bytes = entryBytes(entry)
+  if (entry.bytes > LOG_INDEX_MAX_BYTES) return null
   return entry
 }
 
@@ -498,6 +551,14 @@ export async function readFromIndex(logPath, stat) {
   }
   const entry = cache.get(logPath)
   if (!entry) return null
+  if (
+    !Number.isSafeInteger(entry.expansionUsed) ||
+    entry.expansionUsed < 0 ||
+    entry.expansionUsed > MAX_TOTAL_SOURCE_EXPANSION
+  ) {
+    dropEntry(logPath)
+    return null
+  }
   if (!stat || !Number.isSafeInteger(stat.size)) {
     dropEntry(logPath)
     return null
@@ -744,6 +805,26 @@ function isMarkerAt(index, seq) {
 }
 
 /**
+ * marker 目标的拒绝文案（`markerTargetRejection` 的索引镜像）。
+ * edit marker 与 revert/delete marker 的指引不同：索引必须与全量版同文案。
+ * @param {object} index 索引条目
+ * @param {number} seq 目标 seq
+ * @param {'revert'|'delete'} action 动作
+ * @returns {string} 409 文案
+ */
+function markerRejectionMessage(index, seq, action) {
+  const range = replaceAt(index, seq)
+  if (range && range.edit === true) {
+    return (
+      `seq ${seq} is an edit marker, not a message — edit markers cannot be restored (they are not revert markers) ` +
+      'and cannot be a revert/delete/edit target'
+    )
+  }
+  const verb = action === 'delete' ? 'deleting' : 'reverting'
+  return `seq ${seq} is a revert/delete marker, not a message — restore it instead of ${verb} it`
+}
+
+/**
  * 节点 0（system prompt）保护（`systemHeadRejection` 的镜像）。
  * @param {object} index 索引条目
  * @param {number} startIdx 目标在 surface 上的下标
@@ -775,13 +856,15 @@ export function systemHeadRejectionFromIndex(index, startIdx, shadowedCount) {
 export function planRevertFromIndex(index, targetSeq) {
   const exists = Number.isSafeInteger(targetSeq) && targetSeq >= 0 && targetSeq < index.count
   if (exists && isMarkerAt(index, targetSeq)) {
-    throw new OpsError(`seq ${targetSeq} is a revert/delete marker, not a message — restore it instead of reverting it`, 409)
+    throw new OpsError(markerRejectionMessage(index, targetSeq, 'revert'), 409)
   }
   if (exists && replaceAt(index, targetSeq) !== null) {
     throw new OpsError(`seq ${targetSeq} is a host surface rewrite, not a message — refusing to revert it`, 409)
   }
   const nodes = index.nodes
-  const startIdx = exists ? nodes.indexOf(targetSeq) : -1
+  // 与 planRevertFromEvents 同判：目标必须是 4 种消息类型（tool/result 虽是
+  // surface 节点但不是回滚目标，全量版在消息节点集里查不到 → 409）。
+  const startIdx = exists && MESSAGE_CODES.has(index.types[targetSeq]) ? nodes.indexOf(targetSeq) : -1
   if (startIdx === -1) {
     throw new OpsError(`surface replace: start seq ${targetSeq} not found in surface`, 409)
   }
@@ -803,7 +886,7 @@ export function planDeleteFromIndex(index, seq) {
   const exists = Number.isSafeInteger(seq) && seq >= 0 && seq < index.count
   if (!exists) throw new OpsError(`seq ${seq} not found in this session log`, 404)
   if (isMarkerAt(index, seq)) {
-    throw new OpsError(`seq ${seq} is a revert/delete marker, not a message — restore it instead of deleting it`, 409)
+    throw new OpsError(markerRejectionMessage(index, seq, 'delete'), 409)
   }
   if (replaceAt(index, seq) !== null) {
     throw new OpsError(`seq ${seq} is a host surface rewrite, not a message — refusing to delete it`, 409)

@@ -11,9 +11,9 @@
  *
  * @module dsh-session-manager/session-data
  */
-import { readdir, stat, realpath, rm, rmdir } from 'node:fs/promises'
+import { lstat, readdir, stat, realpath, rm, rmdir } from 'node:fs/promises'
 import { basename, dirname, join, resolve, sep } from 'node:path'
-import { homedir } from 'node:os'
+import { resolveDshHome } from '../../dsh-home.js'
 
 /** Upper bound for the detail snapshot's file and fetch lists. */
 export const MAX_DETAIL_FILES = 200
@@ -78,13 +78,7 @@ export function normId(id) {
  * @returns the absolute path.
  */
 export function dshHome() {
-  const raw = process.env.DSH_HOME
-  const configured = typeof raw === 'string' && raw.trim() !== '' ? raw.trim() : undefined
-  let base = configured ?? join(homedir(), '.dsh')
-  if (base === '~') base = homedir()
-  else if (base.startsWith('~/') || base.startsWith('~\\')) base = join(homedir(), base.slice(2))
-  else if (base.startsWith('~')) base = join(homedir(), base.slice(1))
-  return resolve(base)
+  return resolveDshHome()
 }
 
 /**
@@ -105,6 +99,12 @@ export async function findSessionDirs(id) {
   const root = sessionsRoot()
   const variants = variantsOf(id)
   const found = []
+  try {
+    const rootStat = await lstat(root)
+    if (!rootStat.isDirectory() || rootStat.isSymbolicLink()) return found
+  } catch {
+    return found
+  }
   let entries
   try {
     entries = await readdir(root, { withFileTypes: true })
@@ -112,11 +112,19 @@ export async function findSessionDirs(id) {
     return found
   }
   for (const entry of entries) {
-    if (!entry.isDirectory()) continue
+    if (!entry.isDirectory() || entry.isSymbolicLink()) continue
+    try {
+      const slugStat = await lstat(join(root, entry.name))
+      if (!slugStat.isDirectory() || slugStat.isSymbolicLink()) continue
+    } catch {
+      continue
+    }
     for (const variant of variants) {
       const candidate = join(root, entry.name, variant)
       try {
-        if ((await stat(candidate)).isDirectory() && !found.includes(candidate)) found.push(candidate)
+        // 与 session-file.findSessionDirs 同口径（sec L4）：拒绝符号链接会话目录。
+        const st = await lstat(candidate)
+        if (st.isDirectory() && !st.isSymbolicLink() && !found.includes(candidate)) found.push(candidate)
       } catch {
         // Missing variant in this project directory: keep scanning.
       }
@@ -164,10 +172,10 @@ const captured = new Map()
  */
 export function serviceOf(ctx, name) {
   const hit = captured.get(name)
-  if (hit !== undefined) return hit
+  if (hit !== undefined && hit !== null) return hit
   try {
     const svc = ctx?.get?.(name)
-    if (svc !== undefined) {
+    if (svc !== undefined && svc !== null) {
       captured.set(name, svc)
       return svc
     }
@@ -176,7 +184,7 @@ export function serviceOf(ctx, name) {
   }
   try {
     const svc = ctx?.[name]
-    if (svc !== undefined) return svc
+    if (svc !== undefined && svc !== null) return svc
   } catch {
     // Service getter threw: treat as absent.
   }
@@ -355,17 +363,21 @@ export async function readSessionLog(ctx, id) {
  */
 export function readTitles(ctx) {
   const titles = new Map()
-  const facility = serviceOf(ctx, 'storageDomain')
-  const domain = facility?.get?.('session_projcache')
-  const table = domain?.table?.('sessions')
-  if (table === undefined) return titles
   try {
+    const facility = serviceOf(ctx, 'storageDomain')
+    const domain = facility?.get?.('session_projcache')
+    const table = domain?.table?.('sessions')
+    if (table === undefined) return titles
     for (const [key, record] of table.entries()) {
       const title = record?.rows?.title?.val
       if (typeof title === 'string' && title !== '') titles.set(normId(key), title)
     }
-  } catch {
+  } catch (error) {
     // A closed or absent unit only costs titles; the list still renders.
+    console.warn(
+      '[message-ops] session titles degraded:',
+      error instanceof Error ? error.message : String(error),
+    )
   }
   return titles
 }
@@ -596,23 +608,79 @@ export async function listSessions(ctx) {
 // --- Workspace roots --------------------------------------------------------
 
 /**
- * Resolve every registered workspace root to its real path.
+ * Every declared root directory of one listed workspace across Host generations.
+ * 0.3 exposes `workspace.path`; 0.4 dropped it for `defaultEnvironmentId`, whose
+ * environment stores an ordered `resources` list of `{kind:'dir', path}`
+ * directories (the first is the main directory, later ones are additional writable
+ * roots). Older 0.4 stubs and 0.3 only provide `environments.mainDirectory(id)`,
+ * which stays as the compatibility fallback.
+ * @param registry - workspace registry service.
+ * @param workspace - one workspace from `registry.list()`.
+ * @returns declared paths in resource order; empty when this Host cannot provide any.
+ */
+function declaredWorkspaceRoots(registry, workspace) {
+  const legacy = workspace?.path
+  if (typeof legacy === 'string' && legacy !== '') return [legacy]
+  const environmentId = workspace?.defaultEnvironmentId
+  if (typeof environmentId !== 'string' || environmentId === '') return []
+  const environments = registry?.environments
+  if (environments === undefined) return []
+  if (typeof environments.get === 'function') {
+    let environment
+    try {
+      environment = environments.get(environmentId)
+    } catch {
+      // EnvironmentUnknownError or an unstarted domain: fall through to the
+      // legacy mainDirectory probe, which skips this workspace when it fails too.
+      environment = undefined
+    }
+    if (environment !== null && typeof environment === 'object' && Array.isArray(environment.resources)) {
+      const roots = []
+      for (const resource of environment.resources) {
+        if (resource === null || typeof resource !== 'object' || resource.kind !== 'dir') continue
+        if (typeof resource.path !== 'string' || resource.path.trim() === '') continue
+        roots.push(resource.path)
+      }
+      if (roots.length > 0) return roots
+    }
+  }
+  if (typeof environments.mainDirectory !== 'function') return []
+  try {
+    const main = environments.mainDirectory(environmentId)
+    return typeof main === 'string' && main !== '' ? [main] : []
+  } catch {
+    // Missing environment (EnvironmentUnknownError) or an unstarted domain:
+    // skip only this workspace; the fence stays fail-closed for its files.
+    return []
+  }
+}
+
+/**
+ * Resolve every registered workspace root to its real path. Reads the 0.3
+ * `workspace.path` field and the 0.4 `defaultEnvironmentId` environment store
+ * (all resources, not only the main directory).
  * @param ctx - plugin context.
- * @returns real roots in absolute form.
+ * @returns real roots in absolute form (deduplicated, declaration order kept).
  */
 export async function workspaceRoots(ctx) {
   const registry = serviceOf(ctx, 'workspaceRegistry')
   const roots = []
+  const seen = new Set()
   if (registry === undefined || typeof registry.list !== 'function') return roots
   for (const workspace of registry.list()) {
-    const root = resolve(workspace.path)
-    let real = root
-    try {
-      real = await realpath(root)
-    } catch {
-      // A moved or missing root keeps its declared path for the fence check.
+    for (const declared of declaredWorkspaceRoots(registry, workspace)) {
+      const root = resolve(declared)
+      let real = root
+      try {
+        real = await realpath(root)
+      } catch {
+        // A moved or missing root keeps its declared path for the fence check.
+      }
+      const normalized = real.replace(/[\\/]+$/, '')
+      if (seen.has(normalized)) continue
+      seen.add(normalized)
+      roots.push(normalized)
     }
-    roots.push(real.replace(/[\\/]+$/, ''))
   }
   return roots
 }
@@ -631,17 +699,47 @@ export function isInsideWorkspace(roots, path) {
 }
 
 /**
- * Remove empty parent directories above one deleted file, stopping at the
- * workspace roots or the first non-empty directory.
- * @param target - the deleted file path.
+ * Record whether every parent directory above a file is empty right before it
+ * is deleted. Only directories that were non-empty before the deletion are
+ * candidates for pruning; anything already empty (or unreadable) is preserved.
+ * @param target - the file path about to be deleted.
  * @param roots - real workspace roots.
- * @returns nothing.
+ * @returns a map from directory path to whether it was empty before deletion.
  */
-export async function pruneEmptyDirs(target, roots) {
+export async function snapshotParentDirs(target, roots) {
+  const state = new Map()
   let current = dirname(target)
   const stop = new Set(roots)
   for (;;) {
     if (current === '' || stop.has(current)) break
+    try {
+      state.set(current, (await readdir(current)).length === 0)
+    } catch {
+      // Unknown state: conservatively mark as already empty so it is never pruned.
+      state.set(current, true)
+      break
+    }
+    current = dirname(current)
+  }
+  return state
+}
+
+/**
+ * Remove empty parent directories above one deleted file, stopping at the
+ * workspace roots or the first non-empty directory. When `beforeEmpty` is
+ * supplied, only directories that were non-empty before the deletion (i.e.
+ * became empty because of it) are removed; pre-existing empty directories stay.
+ * @param target - the deleted file path.
+ * @param roots - real workspace roots.
+ * @param beforeEmpty - optional snapshot from {@link snapshotParentDirs}.
+ * @returns nothing.
+ */
+export async function pruneEmptyDirs(target, roots, beforeEmpty = null) {
+  let current = dirname(target)
+  const stop = new Set(roots)
+  for (;;) {
+    if (current === '' || stop.has(current)) break
+    if (beforeEmpty instanceof Map && beforeEmpty.get(current) !== false) break
     let entries
     try {
       entries = await readdir(current)

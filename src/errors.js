@@ -152,6 +152,142 @@ export function publicErrorOf(err, status, where = 'route') {
   return { status, error: message || 'request failed' }
 }
 
+/** 公共 warning 里识别的 errno（与 storageError 同一组映射）。 */
+const PUBLIC_WARNING_CODE_RE = /\b(ENOSPC|EDQUOT|EACCES|EPERM|EROFS|EEXIST|EISDIR|ENOTDIR|ELOOP|ENAMETOOLONG|ENOENT)\b/
+
+/**
+ * 把任意 warning 文案压成可回给客户端/模型的公共文本（0.80.15）。
+ *
+ * 宿主/操作系统错误会带绝对路径（如 `open '/home/.../manifest.json'`）与原始
+ * `EACCES` 等底层文本；warnings 会随 purge/delete/restore 响应进入客户端与模型
+ * 上下文。这里统一脱敏：识别已知 errno 后改写为与 `storageError` 同口径的可操作
+ * 文案（不含路径/原始 OS 报文；`what` 项名与下一步动作保留）；未知文本则替换绝对
+ * 路径为 `<path>`、压平控制字符并截断。原始错误仍由调用点写服务端日志。
+ * @param {unknown} warning 原始 warning 字符串
+ * @param {string} [where] 日志用调用点标签
+ * @returns {string} 脱敏后的 warning
+ */
+/** 把公共 warning 文本里的绝对路径 / file URI / UNC 路径替换成 `<path>`。 */
+function redactPublicPaths(text) {
+  let out = String(text)
+  const savedUrls = []
+  const safeSchemes = new Set(['http', 'https', 'ws', 'wss'])
+  // 先摘出 URL：file://（含 file://// 多重斜杠）与非网络 scheme 按路径脱敏；http(s)/ws(s) 原样保留。
+  out = out.replace(/\b([A-Za-z][A-Za-z0-9+.-]*):\/\/[^\s'"`<>]+/g, (match, scheme) => {
+    if (!safeSchemes.has(scheme.toLowerCase())) return '<path>'
+    const token = `\u0001url${savedUrls.length}\u0001`
+    savedUrls.push(match)
+    return token
+  })
+  // 引号内（单引号/双引号/反引号）的绝对路径：POSIX（含多重斜杠）、UNC、\\?\、盘符。
+  out = out.replace(/(['"`])((?:\/{1,}[^'"`]*)|(?:\\\\[^'"`]*)|(?:[A-Za-z]:\\[^'"`]*))\1/g, '$1<path>$1')
+  // 未加引号的绝对路径：UNC / \\?\（路径内可含盘符冒号）、盘符、POSIX（含多重斜杠）。
+  out = out.replace(/(^|[\s(=:,\[`'"])\\\\[^\s'"`;)\]}]+/g, '$1<path>')
+  out = out.replace(/(^|[\s(=:,\[`'"])[A-Za-z]:\\[^\s'"`;)\]}]+/g, '$1<path>')
+  out = out.replace(/(^|[\s(=:,\[`'"])\/{1,}[^\s'"`;:,)\]}]+/g, '$1<path>')
+  for (let i = 0; i < savedUrls.length; i += 1) {
+    out = out.replace(`\u0001url${i}\u0001`, savedUrls[i])
+  }
+  return out
+}
+
+/** 清洗 warning 的 `what` 前缀：脱敏路径、压平控制字符、限制长度；无有效标签时用默认值。 */
+function sanitizePublicWarningLabel(rawWhat) {
+  let label = redactPublicPaths(rawWhat)
+    .replace(/[\u0000-\u001f\u007f]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+  if (!label || label === '<path>' || PUBLIC_WARNING_CODE_RE.test(label)) label = 'metadata update'
+  if (label.length > 80) label = `${label.slice(0, 77)}...`
+  return label
+}
+
+/**
+ * 把任意 warning 文案压成可回给客户端/模型的公共文本（0.80.15，0.80.18 扩覆盖）。
+ *
+ * 宿主/操作系统错误会带绝对路径（如 `open '/home/.../manifest.json'`、UNC/`\\?\`
+ * 路径、`file:///` URI、多重斜杠）与原始 `EACCES` 等底层文本；warnings 会随
+ * purge/delete/restore 响应进入客户端与模型上下文。这里统一脱敏：识别已知 errno
+ * 后改写为与 `storageError` 同口径的可操作文案（不含路径/原始 OS 报文；`what`
+ * 项名与下一步动作保留），`what` 前缀本身也走同一路径/控制字符清洗；未知文本则
+ * 替换绝对路径为 `<path>`、压平控制字符并截断到 280 字符。原始错误仍由调用点写
+ * 服务端日志。
+ * @param {unknown} warning 原始 warning 字符串
+ * @param {string} [where] 日志用调用点标签
+ * @returns {string} 脱敏后的 warning
+ */
+export function sanitizePublicWarning(warning, where = 'warnings') {
+  const raw = String(warning == null ? '' : warning)
+  const splitAt = raw.indexOf(': ')
+  const rawWhat = splitAt > 0 ? raw.slice(0, splitAt).trim() : ''
+  const what = sanitizePublicWarningLabel(rawWhat)
+  let cleaned = redactPublicPaths(raw)
+  const codeMatch = PUBLIC_WARNING_CODE_RE.exec(cleaned)
+  let result
+  if (codeMatch) {
+    const code = codeMatch[1]
+    if (STORAGE_FULL_CODES.has(code)) {
+      result = `${what}: out of disk space; ${FREE_SPACE}`
+    } else if (STORAGE_PERMISSION_CODES.has(code)) {
+      result = `${what}: permission denied; ${FIX_PERMISSIONS}`
+    } else if (STORAGE_LAYOUT_CODES.has(code)) {
+      result = `${what}: unexpected filesystem entry (${code}); ${FIX_LAYOUT}`
+    } else if (STORAGE_PATH_TOO_LONG_CODES.has(code)) {
+      result = `${what}: path is too long (${code}); ${FIX_PATH_LENGTH}`
+    } else if (STORAGE_MISSING_CODES.has(code)) {
+      result = `${what}: was not found (${code}); it may have been deleted or moved — refresh and retry`
+    }
+  }
+  if (result === undefined) {
+    // 未知/无 errno 的文本：只脱敏绝对路径并限制长度，保留可操作原文。
+    cleaned = cleaned.replace(/[\u0000-\u001f\u007f]+/g, ' ').replace(/\s+/g, ' ').trim()
+    if (cleaned.length > 280) cleaned = `${cleaned.slice(0, 277)}...`
+    result = cleaned || 'operation completed with a non-fatal warning'
+  }
+  if (result.length > 280) result = `${result.slice(0, 277)}...`
+  return result
+}
+
+/**
+ * 把错误对象转成公共 warning 文案：已知存储 errno 使用与 `storageError` 同口径
+ * 的可操作文案，其余走 {@link sanitizePublicWarning} 脱敏。原始错误只进服务端日志。
+ * @param {string} what 失败的元数据/对象名称
+ * @param {unknown} error 原始错误
+ * @param {string} [where] 日志用调用点标签
+ * @returns {string} 面向调用方的 warning
+ */
+export function publicWarningOf(what, error, where = 'warnings') {
+  const raw = String((error && error.message) || error)
+  const code = errorCodeOf(error)
+  console.warn(`[message-ops] warning (${where}):`, what, raw)
+  if (STORAGE_FULL_CODES.has(code)) return `${what}: out of disk space; ${FREE_SPACE}`
+  if (STORAGE_PERMISSION_CODES.has(code)) return `${what}: permission denied; ${FIX_PERMISSIONS}`
+  if (STORAGE_LAYOUT_CODES.has(code)) return `${what}: unexpected filesystem entry (${code}); ${FIX_LAYOUT}`
+  if (STORAGE_PATH_TOO_LONG_CODES.has(code)) return `${what}: path is too long (${code}); ${FIX_PATH_LENGTH}`
+  if (STORAGE_MISSING_CODES.has(code)) return `${what}: was not found (${code}); it may have been deleted or moved — refresh and retry`
+  return sanitizePublicWarning(`${what}: ${raw}`, where)
+}
+
+/**
+ * 批量脱敏 warnings 数组：保持首次出现顺序、去掉空项与脱敏后重复项。
+ * @param {unknown} warnings 原始 warnings
+ * @param {string} [where] 日志用调用点标签
+ * @returns {string[]} 脱敏后的 warnings 副本
+ */
+export function sanitizePublicWarnings(warnings, where = 'warnings') {
+  if (!Array.isArray(warnings)) return []
+  const out = []
+  const seen = new Set()
+  for (const warning of warnings) {
+    if (warning === undefined || warning === null || String(warning) === '') continue
+    const text = sanitizePublicWarning(warning, where)
+    if (seen.has(text)) continue
+    seen.add(text)
+    out.push(text)
+  }
+  return out
+}
+
 /**
  * 从错误（含 `AggregateError` 的子错误）里取第一个 POSIX 错误码。
  * @param {unknown} error 原始错误
@@ -182,6 +318,20 @@ const STORAGE_PERMISSION_CODES = new Set(['EACCES', 'EPERM', 'EROFS'])
  */
 const STORAGE_LAYOUT_CODES = new Set(['EEXIST', 'EISDIR', 'ENOTDIR', 'ELOOP'])
 const FIX_LAYOUT = 'remove or rename the conflicting entry under the dsh data directory (message-ops/), then retry'
+/**
+ * 路径组件超过内核/文件系统上限（ENAMETOOLONG）→ 413（不是 500）。
+ * 请求本身合法，但数据目录/session 路径过长，任何重试都不会自愈；必须给出缩短路径
+ * 的动作。`detail` 仅进日志，响应体不含任何路径。
+ */
+const STORAGE_PATH_TOO_LONG_CODES = new Set(['ENAMETOOLONG'])
+const FIX_PATH_LENGTH = 'move the dsh data directory to a shorter path (or use a shorter session id), then retry'
+/**
+ * 目标条目不存在（ENOENT）→ 404（不是 500）。
+ * 写路径上日志目录缺失/会话被并发删除属「目标不存在」；客户端按 404 收起会话，
+ * 500 会诱发无效重试。与 `errorStatusOf` 的通用未知异常 500 兜底不冲突：
+ * 只有进入存储错误映射的 ENOENT 才收敛为 404。
+ */
+const STORAGE_MISSING_CODES = new Set(['ENOENT'])
 
 /**
  * 把底层存储错误转成**可操作**的 OpsError（磁盘满 507 / 权限 403）。
@@ -215,6 +365,14 @@ export function storageError(action, what, error, opts = {}) {
   if (STORAGE_LAYOUT_CODES.has(code)) {
     console.warn('[message-ops] storage layout conflict (' + action + '):', detail)
     return new OpsError(`${action} failed: unexpected filesystem entry for ${what} (${code}); ${FIX_LAYOUT}`, 409)
+  }
+  if (STORAGE_PATH_TOO_LONG_CODES.has(code)) {
+    console.warn('[message-ops] storage path too long (' + action + '):', detail)
+    return new OpsError(`${action} failed: ${what} path is too long (${code}); ${FIX_PATH_LENGTH}`, 413)
+  }
+  if (STORAGE_MISSING_CODES.has(code)) {
+    console.warn('[message-ops] storage target missing (' + action + '):', detail)
+    return new OpsError(`${action} failed: ${what} was not found (${code}); it may have been deleted or moved — refresh and retry`, 404)
   }
   return new OpsError(`${action} failed: ${what} could not be accessed (${code || 'unknown error'})`, 500)
 }
@@ -260,6 +418,14 @@ export function writeFailureError(action, error) {
         403,
       )
     }
+    if (STORAGE_PATH_TOO_LONG_CODES.has(code)) {
+      console.warn('[message-ops] append + rollback failed (path too long):', String((error && error.message) || error))
+      return new OpsError(`${action} failed: the session log path is too long (${code}); ${FIX_PATH_LENGTH}`, 413)
+    }
+    if (STORAGE_MISSING_CODES.has(code)) {
+      console.warn('[message-ops] append + rollback failed (missing):', String((error && error.message) || error))
+      return new OpsError(`${action} failed: the session log was not found (${code}); it may have been deleted or moved — reopen the session from the list and retry`, 404)
+    }
     return error
   }
   if (STORAGE_FULL_CODES.has(code)) {
@@ -276,6 +442,14 @@ export function writeFailureError(action, error) {
       `${action} failed: unexpected filesystem entry for the session log (${code}); the session log is unchanged — ${FIX_LAYOUT}`,
       409,
     )
+  }
+  if (STORAGE_PATH_TOO_LONG_CODES.has(code)) {
+    console.warn('[message-ops] append failed (path too long):', String((error && error.message) || error))
+    return new OpsError(`${action} failed: the session log path is too long (${code}); the session log is unchanged — ${FIX_PATH_LENGTH}`, 413)
+  }
+  if (STORAGE_MISSING_CODES.has(code)) {
+    console.warn('[message-ops] append failed (missing):', String((error && error.message) || error))
+    return new OpsError(`${action} failed: the session log was not found (${code}); it may have been deleted or moved — reopen the session from the list and retry`, 404)
   }
   return error
 }

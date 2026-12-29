@@ -14,6 +14,7 @@
  * 这是「跨进程」唯一可信的证据 —— 同进程两次获取本来就看不到对方的 in-memory 状态。
  */
 import test, { after } from 'node:test'
+import { makeTempDir } from './_tmp.js'
 import assert from 'node:assert/strict'
 import fs from 'node:fs'
 import os from 'node:os'
@@ -21,7 +22,7 @@ import path from 'node:path'
 import { createHash } from 'node:crypto'
 import { spawn } from 'node:child_process'
 
-const HOME = fs.mkdtempSync(path.join(os.tmpdir(), 'mops-xproc-lock-'))
+const HOME = makeTempDir('mops-xproc-lock-')
 process.env.DSH_HOME = HOME
 
 const {
@@ -242,9 +243,9 @@ test('两个子进程同时抢同一把锁：恰好 1 个拿到，另一个 409 
   assert.deepEqual(losers[0].result, { ok: false, status: 409, code: 'XPROC_LOCK_BUSY' })
   assert.equal(fs.existsSync(lockPath), false, '持锁子进程退出后锁文件必须已删除')
   assert.equal(
-    fs.readdirSync(dir).filter(name => name.includes('.stale-')).length,
+    fs.readdirSync(dir).filter(name => name.includes('.stale-') || name.includes('.steal') || name.includes('.dead-')).length,
     0,
-    '抢占路径不得在目录里留下 .stale-* 垃圾文件',
+    '抢占路径不得在目录里留下 .stale-* / 声明垃圾文件',
   )
 })
 

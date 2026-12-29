@@ -36,8 +36,12 @@
       )
     }
 
-    function openTrashView() {
-      window.dispatchEvent(new CustomEvent(EVENT, { detail: { trashOnly: true } }))
+    function openTrashView(event) {
+      const detail = { trashOnly: true }
+      const trigger = event && event.currentTarget
+      // 0.80.17：触摸点按不一定聚焦按钮，打开入口显式传入实际触发元素。
+      if (trigger && typeof trigger.focus === 'function') detail.trigger = trigger
+      window.dispatchEvent(new CustomEvent(EVENT, { detail }))
     }
 
     /** 右下角浮层胶囊（0.54.0 形态；只在偏好为 floating 时渲染）。 */
@@ -46,22 +50,43 @@
       ensurePanelStyle()
       useLocaleRevision()
       const prefs = useUiPrefs()
-      const { entries } = useTrashEntries()
-      if (prefs.trashLocation !== 'floating') return null
+      // 0.80.3（P2-8）：只有当前偏好位置的入口订阅回收站数据；未落定前不按默认值
+      // 提前拉取。hook 仍无条件调用（仅传 enabled），保持 hooks 顺序稳定。
+      const active = uiPrefsLoaded() && prefs.trashLocation === 'floating'
+      const { entries, state, error } = useTrashEntries(active)
+      if (!active) return null
       const count = entries.length
-      if (count <= 0) return null
+      const stale = state === 'error'
+      if (count <= 0 && !stale) return null
+      // 0.80.7：共享 store 刷新失败时保留旧 entries，但不能静默当成功 ——
+      // 胶囊显示可见警告 + title 暴露最后一次错误，点击仍可进回收站重试。
+      const errorText = stale ? error || t('panel.loadFail') : ''
+      const label = count > 0 ? t('chip.trash', { n: count }) : t('chip.trashLoadFail')
       return React.createElement(
         'button',
         {
           type: 'button',
-          className: 'mopsTrashChip',
+          className: 'mopsTrashChip' + (stale ? ' mopsTrashStale' : ''),
           'data-dsh-message-ops': 'trash-chip',
-          title: t('chip.trashHint'),
-          'aria-label': t('chip.trash', { n: count }),
+          'data-stale': stale ? 'true' : undefined,
+          title: stale ? t('chip.trashHint') + ' · ' + errorText : t('chip.trashHint'),
+          'aria-label': stale ? label + ' · ' + errorText : label,
           onClick: openTrashView,
         },
         React.createElement(TrashIcon, null),
-        t('chip.trash', { n: count }),
+        label,
+        stale && count > 0
+          ? React.createElement(
+              'span',
+              {
+                className: 'mopsTrashWarn',
+                role: 'status',
+                title: errorText,
+                'aria-label': errorText,
+              },
+              '!',
+            )
+          : null,
       )
     }
 
@@ -74,22 +99,40 @@
       ensurePanelStyle()
       useLocaleRevision()
       const prefs = useUiPrefs()
-      const { entries } = useTrashEntries()
-      if (prefs.trashLocation !== 'sidebar') return null
+      const active = uiPrefsLoaded() && prefs.trashLocation === 'sidebar'
+      const { entries, state, error } = useTrashEntries(active)
+      if (!active) return null
       const count = entries.length
-      if (count <= 0) return null
+      const stale = state === 'error'
+      if (count <= 0 && !stale) return null
+      // 0.80.7：与胶囊同口径，侧栏入口失败时保留旧计数但显示警告与最后一次错误。
+      const errorText = stale ? error || t('panel.loadFail') : ''
+      const label = count > 0 ? t('chip.trash', { n: count }) : t('chip.trashLoadFail')
       const wide = !(props && props.wide === false)
       return React.createElement(
         'button',
         {
           type: 'button',
-          className: 'mopsTrashShortcut',
+          className: 'mopsTrashShortcut' + (stale ? ' mopsTrashStale' : ''),
           'data-dsh-message-ops': 'trash-shortcut',
-          'aria-label': t('chip.trash', { n: count }),
-          title: t('chip.trashHint'),
+          'data-stale': stale ? 'true' : undefined,
+          'aria-label': stale ? label + ' · ' + errorText : label,
+          title: stale ? t('chip.trashHint') + ' · ' + errorText : t('chip.trashHint'),
           onClick: openTrashView,
         },
         React.createElement(TrashIcon, null),
-        wide ? React.createElement('span', { className: 'mopsTrashShortcutLabel' }, String(count)) : null,
+        wide && count > 0 ? React.createElement('span', { className: 'mopsTrashShortcutLabel' }, String(count)) : null,
+        stale && count > 0
+          ? React.createElement(
+              'span',
+              {
+                className: 'mopsTrashWarn',
+                role: 'status',
+                title: errorText,
+                'aria-label': errorText,
+              },
+              '!',
+            )
+          : null,
       )
     }

@@ -14,6 +14,7 @@
  * 那两组测试；这里额外断言 shadowed 在缓存前后逐位一致。
  */
 import test from "node:test"
+import { makeTempDir } from './_tmp.js'
 import assert from "node:assert/strict"
 import fs from "node:fs"
 import os from "node:os"
@@ -22,7 +23,7 @@ import url from "node:url"
 import { zstdCompressSync, constants } from "node:zlib"
 
 const ROOT = path.resolve(path.dirname(url.fileURLToPath(import.meta.url)), "..")
-process.env.DSH_HOME = fs.mkdtempSync(path.join(os.tmpdir(), "dsh-msgops-cache-"))
+process.env.DSH_HOME = makeTempDir('dsh-msgops-cache-')
 
 const { encodeSessionFile, listMessages } = await import("../src/session-file.js")
 const { _internals } = await import("../src/index.js")
@@ -129,7 +130,7 @@ test("缓存条目不含 raw events，且 LRU 上限 48", async () => {
   const derived = await entry.promise
   assert.ok(!("events" in derived), "derived 不得持有 raw events（114MB/次）")
   // 0.40.4：派生结果额外带读取规模（frameCount/partial），供 GET 提示大日志成本
-  assert.deepEqual(Object.keys(derived).sort(), ["frameCount", "header", "messages", "partial", "sessionTitle", "shadowed", "turnEndSeq"])
+  assert.deepEqual(Object.keys(derived).sort(), ["editShadowed", "frameCount", "header", "messages", "ownShadowed", "partial", "sessionTitle", "shadowed", "turnEndSeq"])
   assert.equal(derived.messages.length, listMessages(EVENTS).length)
 
   // 再灌 60 个真实会话日志 → 上限必须是 48（0.33.4：16 在顺序浏览 20 个会话时 0% 命中），

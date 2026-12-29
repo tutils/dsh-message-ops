@@ -17,6 +17,7 @@
  *   6. /search 与 /messages 共用同一层缓存：先 list 再 search 不得再读盘。
  */
 import test from 'node:test'
+import { makeTempDir } from './_tmp.js'
 import assert from 'node:assert/strict'
 import fs from 'node:fs'
 import os from 'node:os'
@@ -27,7 +28,7 @@ import { zstdCompressSync, constants } from 'node:zlib'
 const ROOT = path.resolve(path.dirname(url.fileURLToPath(import.meta.url)), '..')
 // 必须在 import src/index.js **之前**定好 DSH_HOME（sessionsRoot 每次调用现读 env，
 // 但这里显式隔离，避免污染开发者本机 ~/.dsh）。
-process.env.DSH_HOME = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-msgops-textcache-'))
+process.env.DSH_HOME = makeTempDir('dsh-msgops-textcache-')
 
 const { encodeSessionFile, readSessionFileAsync, messageTextFull, listMessages } = await import('../src/session-file.js')
 const { _internals, apply } = await import('../src/index.js')
@@ -259,9 +260,10 @@ test('9 · 文本索引挂在 derived 上，但 derived 的对外形状不变', 
   derivedCache.clear()
   const derived = await _internals.loadDerived(LOG)
   // 0.40.4：多出 frameCount/partial 两个标量（大日志规模提示），全文索引仍不得泄进去
+  // 0.80.0：多出 editShadowed（独立编辑替换的遮蔽集）；0.80.1 多出 ownShadowed（回滚/删除遮蔽集），仍只放标量/集合，不放全文
   assert.deepEqual(
     Object.keys(derived).sort(),
-    ['frameCount', 'header', 'messages', 'partial', 'sessionTitle', 'shadowed', 'turnEndSeq'],
+    ['editShadowed', 'frameCount', 'header', 'messages', 'ownShadowed', 'partial', 'sessionTitle', 'shadowed', 'turnEndSeq'],
     'derived 的键集合是既有契约：全文索引不得泄进去（否则响应体跟着膨胀）',
   )
   const texts = derivedTexts.get(derived)

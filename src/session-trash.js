@@ -11,20 +11,31 @@
  * can be tested with a temporary DSH_HOME and an in-memory storageDomain.
  */
 import fs from 'node:fs'
-import os from 'node:os'
 import path from 'node:path'
 import { randomUUID } from 'node:crypto'
 import { serviceOf } from './host-services.js'
+import { resolveDshHome } from './dsh-home.js'
 // 0.57.0（error-surface）：存储/歧义类错误与文案单点在 errors.js —— 回收站与消息级
 // 写路径必须是同一套 507/403 文案（此前各写一套：同一 ENOSPC 在回收站是 507，
 // 在消息级 /delete 是 500「internal error」）。
-import { storageError, ambiguousSessionError } from './errors.js'
+import {
+  storageError,
+  ambiguousSessionError,
+  errorStatusOf,
+  publicErrorOf,
+  publicWarningOf,
+  sanitizePublicWarning,
+  sanitizePublicWarnings,
+} from './errors.js'
 import { withSessionLock } from './write-lock.js'
 import {
   noteMetaFailure,
+  noteMetaDegraded,
   projectionTable,
   purgeHostMetadata,
+  workspaceAccounts,
   workspaceDomain,
+  workspaceEntitiesFor,
   workspaceRegistryOf,
 } from './host-meta.js'
 import {
@@ -40,6 +51,8 @@ import {
 import { cascadeDescendantsOf } from './session-cascade.js'
 
 export const TRASH_RETENTION_MS = 7 * 24 * 60 * 60 * 1000
+/** 清单读取上限（合法清单是会话/回收站元数据；超限按损坏条目处理，避免整份读入）。 */
+const MAX_MANIFEST_BYTES = 4 * 1024 * 1024
 const TRASH_ID_RE = /^\d{10,}-[0-9a-f]{8}$/
 /** `purgeExpired` 只自动清理这两种正常态；其余状态（尤其 moving）是人工恢复孤儿。 */
 const AUTO_PURGE_STATES = new Set(['trashed', 'pending-move'])
@@ -49,12 +62,35 @@ const AUTO_PURGE_STATES = new Set(['trashed', 'pending-move'])
  */
 const TRASH_ID_TIMESTAMP_FLOOR = 1e12
 
-function dshHome() {
-  return process.env.DSH_HOME || path.join(os.homedir(), '.dsh')
+export function trashRoot() {
+  return path.join(resolveDshHome(), 'trash', 'session-ops')
 }
 
-export function trashRoot() {
-  return path.join(dshHome(), 'trash', 'session-ops')
+/**
+ * 回收站根（及上级 `trash`）必须真实存在或是可新建的真实目录，绝不能是 symlink
+ * 或普通文件——否则写/恢复/清理会跟随链接操作 DSH_HOME 之外的文件。
+ * @param {string} action 错误文案里的动作名
+ * @returns {void}
+ * @throws {OpsError} 409 布局冲突
+ */
+function assertTrashRootUsable(action) {
+  const base = path.join(resolveDshHome(), 'trash')
+  const root = path.join(base, 'session-ops')
+  for (const target of [base, root]) {
+    let st
+    try {
+      st = fs.lstatSync(target)
+    } catch (error) {
+      if (error && error.code === 'ENOENT') return
+      throw storageError(action, 'the trash directory', error)
+    }
+    if (!st.isSymbolicLink() && st.isDirectory()) continue
+    const layoutError = Object.assign(
+      new Error(st.isSymbolicLink() ? 'the trash path is a symbolic link' : 'the trash path is not a directory'),
+      { code: st.isSymbolicLink() ? 'ELOOP' : 'ENOTDIR' },
+    )
+    throw storageError(action, 'the trash directory', layoutError)
+  }
 }
 
 function cloneJson(value) {
@@ -68,6 +104,7 @@ function cloneJson(value) {
 function findAllSessionDirs(sessionId) {
   const root = sessionsRoot()
   const variants = sessionIdVariants(sessionId)
+  if (!isRealDirectory(root)) return []
   let slugs = []
   try {
     slugs = fs.readdirSync(root, { withFileTypes: true })
@@ -76,11 +113,14 @@ function findAllSessionDirs(sessionId) {
   }
   const found = []
   for (const slug of slugs) {
-    if (!slug.isDirectory()) continue
+    if (!slug.isDirectory() || slug.isSymbolicLink()) continue
+    if (!isRealDirectory(path.join(root, slug.name))) continue
     for (const variant of variants) {
       const dir = path.join(root, slug.name, variant)
       try {
-        if (fs.statSync(dir).isDirectory() && !found.some(x => x.dir === dir)) {
+        // 与 session-file.findSessionDirs 同口径（sec L4）：用 lstat 拒绝符号链接会话目录。
+        const st = fs.lstatSync(dir)
+        if (st.isDirectory() && !st.isSymbolicLink() && !found.some(x => x.dir === dir)) {
           found.push({ dir, slug: slug.name, name: variant })
         }
       } catch {
@@ -89,6 +129,30 @@ function findAllSessionDirs(sessionId) {
     }
   }
   return found
+}
+
+/** lstat 判真目录（拒绝 symlink；不抛错）。 */
+function isRealDirectory(target) {
+  try {
+    const st = fs.lstatSync(target)
+    return st.isDirectory() && !st.isSymbolicLink()
+  } catch {
+    return false
+  }
+}
+
+/** 清单 <project> / <session> 段长度与控制字符校验。 */
+function manifestSegmentProblem(part, kind) {
+  if (typeof part !== 'string' || part.length === 0 || part === '.' || part === '..') {
+    return `its directory entry has an invalid ${kind} segment`
+  }
+  if (/[\u0000-\u001f\u007f-\u009f]/.test(part)) {
+    return `its directory entry has an invalid ${kind} segment (control characters are not allowed)`
+  }
+  if (Buffer.byteLength(part, 'utf8') > 255) {
+    return `its directory entry has an invalid ${kind} segment (longer than 255 bytes)`
+  }
+  return null
 }
 
 function titleOfRow(row) {
@@ -266,6 +330,51 @@ export async function resolveDeleteConfirmation(ctx, sessionId) {
   return { dirs, meta, title, confirmTitle: title }
 }
 
+/**
+ * live 无磁盘目录会话（宿主只在 flush 时建文件）的确认信息。
+ *
+ * 没有日志/header 可读，标题回退链与 `resolveSessionTitle` 的无目录分支一致：
+ * 投影行标题 → sessionId。仍然走同一套严格标题校验，不跳过用户确认保护。
+ * @param {object} ctx 插件上下文
+ * @param {string} sessionId 会话 id
+ * @returns {{dirs:Array, meta:object, title:string, confirmTitle:string}}
+ */
+function resolveLiveNoDirConfirmation(ctx, sessionId) {
+  const meta = readMetadata(ctx, sessionId)
+  const title = titleOfRow(meta.projRow) || sessionId
+  return { dirs: [], meta, title, confirmTitle: title }
+}
+
+/**
+ * purge 路径共用的确认信息：有磁盘目录时走完整标题链（与 `/messages` 同源）；
+ * live 无目录会话走专用回退，不再因为 `findAllSessionDirs` 为空而恒 404。
+ * @param {object} ctx 插件上下文
+ * @param {string} sessionId 会话 id
+ * @param {Array} dirs `findAllSessionDirs` 的结果
+ * @returns {Promise<{dirs:Array, meta:object, title:string, confirmTitle:string}>}
+ */
+async function resolvePurgeConfirmation(ctx, sessionId, dirs) {
+  if (dirs.length === 1) return await resolveDeleteConfirmation(ctx, sessionId)
+  return resolveLiveNoDirConfirmation(ctx, sessionId)
+}
+
+/** 已永久删除子代理的不可逆部分成功说明；无子代理时为空字符串。 */
+function purgedChildrenNote(purgedChildren) {
+  return purgedChildren.length > 0
+    ? `; previously purged subagent session(s) were permanently removed before the failure: ${purgedChildren.join(', ')}`
+    : ''
+}
+
+/** 把不可逆的部分成功说明追加到错误文案（保留原错误类型/状态码）。 */
+function appendErrorNote(error, note) {
+  if (!note) return error
+  if (error instanceof Error) {
+    error.message = `${error.message}${note}`
+    return error
+  }
+  return new OpsError(`${String(error)}${note}`, 500)
+}
+
 function readMetadata(ctx, sessionId) {
   const variants = sessionIdVariants(sessionId)
   const projRows = []
@@ -320,6 +429,211 @@ function readMetadata(ctx, sessionId) {
   }
 }
 
+/** registry 是否提供按工作区实体操作成员关系的 API（0.3/0.4 都有 list/get）。 */
+function registryHasMembershipApi(registry) {
+  return !!registry && (typeof registry.list === 'function' || typeof registry.get === 'function')
+}
+
+/** 读取 registry 的 archive/pin 集合（getter 优先，0.3/0.4 都提供；退化到 requireState）。 */
+function registryGlobalSets(registry) {
+  const sets = { archived: null, pinned: null, state: null }
+  if (!registry) return sets
+  try {
+    if (Array.isArray(registry.archivedSessionIds)) sets.archived = registry.archivedSessionIds
+  } catch {
+    /* getter 抛：registry 未启动 */
+  }
+  try {
+    if (Array.isArray(registry.pinnedSessionIds)) sets.pinned = registry.pinnedSessionIds
+  } catch {
+    /* getter 抛：registry 未启动 */
+  }
+  try {
+    if (typeof registry.requireState === 'function') sets.state = registry.requireState()
+  } catch {
+    /* registry 未启动 */
+  }
+  if (sets.archived === null && sets.state && Array.isArray(sets.state.archivedSessionIds)) sets.archived = sets.state.archivedSessionIds
+  if (sets.pinned === null && sets.state && Array.isArray(sets.state.pinnedSessionIds)) sets.pinned = sets.state.pinnedSessionIds
+  return sets
+}
+
+/**
+ * 通过官方 `workspace.detachSession` 摘除成员（0.3/0.4 都实现，幂等且同步内存快照）。
+ * @returns {{handled:boolean, removed:boolean, fallback:Set<string>}} `fallback` 为
+ *   找不到实体或实体没有 detachSession 的 workspace id，由调用方降级直写并告警。
+ */
+async function detachMembershipViaRegistry(registry, variants, workspaceIds, warnings) {
+  const fallback = new Set()
+  let removed = false
+  if (!registryHasMembershipApi(registry)) {
+    for (const wid of workspaceIds) fallback.add(wid)
+    return { handled: false, removed, fallback }
+  }
+  const entities = workspaceEntitiesFor(registry, variants, workspaceIds)
+  const byId = new Map()
+  for (const entity of entities) {
+    if (entity && typeof entity.id === 'string' && entity.id !== '') byId.set(entity.id, entity)
+  }
+  const explicit = Array.isArray(workspaceIds) ? workspaceIds : []
+  for (const wid of explicit) {
+    let entity = byId.get(wid)
+    if (!entity && typeof registry.get === 'function') {
+      try {
+        entity = registry.get(wid)
+      } catch {
+        entity = undefined
+      }
+    }
+    if (!entity || typeof entity.detachSession !== 'function') {
+      fallback.add(wid)
+      continue
+    }
+    for (const variant of variants) {
+      const matched = workspaceAccounts(entity, [variant])
+      try {
+        await entity.detachSession(variant)
+        if (matched) removed = true
+      } catch (error) {
+        noteMetaFailure(warnings, `workspace ${wid} membership`, error)
+      }
+    }
+  }
+  // 清单没点名（或 workspaceIds 陈旧缺失）但 registry.list() 仍记着该会话的：
+  for (const entity of entities) {
+    const wid = typeof entity.id === 'string' && entity.id ? entity.id : null
+    if (wid && explicit.includes(wid)) continue
+    if (!workspaceAccounts(entity, variants)) continue
+    if (typeof entity.detachSession !== 'function') {
+      if (wid) fallback.add(wid)
+      continue
+    }
+    for (const variant of variants) {
+      if (!workspaceAccounts(entity, [variant])) continue
+      try {
+        await entity.detachSession(variant)
+        removed = true
+      } catch (error) {
+        noteMetaFailure(warnings, `workspace ${wid ? `${wid} ` : ''}membership`, error)
+      }
+    }
+  }
+  return { handled: fallback.size === 0, removed, fallback }
+}
+
+/** 降级路径：直接写 storageDomain 的 workspaces 表（无 registry/API 时），并显式告警。 */
+async function detachMembershipDirect(ctx, variants, workspaceIds, warnings, reason, onlyIds = null) {
+  const ws = workspaceDomain(ctx)
+  let removed = false
+  let touched = false
+  const needsFallback = workspaceIds.some(wid => !onlyIds || onlyIds.has(wid))
+  if (!ws || typeof ws.table !== 'function') {
+    if (needsFallback) noteMetaDegraded(warnings, 'workspace membership', `${reason}; workspace storage domain is unavailable`)
+    return removed
+  }
+  let workspaces = null
+  try {
+    workspaces = ws.table('workspaces')
+  } catch (error) {
+    noteMetaFailure(warnings, 'workspace membership', error)
+  }
+  if (!workspaces || typeof workspaces.entries !== 'function') {
+    if (needsFallback) noteMetaDegraded(warnings, 'workspace membership', `${reason}; workspace table is unavailable`)
+    return removed
+  }
+  try {
+    for (const [wid, rec] of workspaces.entries()) {
+      if (onlyIds && !onlyIds.has(wid)) continue
+      if (!rec || !Array.isArray(rec.sessionIds)) continue
+      const next = rec.sessionIds.filter(x => !variants.includes(x))
+      if (next.length === rec.sessionIds.length) continue
+      try {
+        await workspaces.put(wid, { ...rec, sessionIds: next })
+        touched = true
+        removed = true
+      } catch (error) {
+        noteMetaFailure(warnings, `workspace ${wid} membership`, error)
+      }
+    }
+  } catch (error) {
+    noteMetaFailure(warnings, 'workspace membership', error)
+  }
+  if (touched) noteMetaDegraded(warnings, 'workspace membership', `${reason}; removed workspace membership directly from the storage domain`)
+  return removed
+}
+
+/** 通过官方 unarchiveSession/unpinSession 清理集合（0.3/0.4 的移除操作不做存在性校验）。 */
+async function stripWorkspaceSetsViaRegistry(registry, variants, warnings) {
+  let removed = false
+  for (const [method, label] of [['unarchiveSession', 'workspace archive set'], ['unpinSession', 'workspace pin set']]) {
+    if (typeof registry[method] !== 'function') {
+      noteMetaDegraded(warnings, label, `host workspaceRegistry does not expose ${method}; not written directly while the registry is active`)
+      continue
+    }
+    for (const variant of variants) {
+      try {
+        await registry[method](variant)
+        removed = true
+      } catch (error) {
+        noteMetaFailure(warnings, label, error)
+      }
+    }
+  }
+  const after = registryGlobalSets(registry)
+  const stillArchived = Array.isArray(after.archived) && after.archived.some(x => variants.includes(x))
+  const stillPinned = Array.isArray(after.pinned) && after.pinned.some(x => variants.includes(x))
+  if (!stillArchived && !stillPinned) return removed
+  if (typeof registry.setState === 'function') {
+    try {
+      const state = after.state || (typeof registry.requireState === 'function' ? registry.requireState() : null)
+      if (!state) return removed
+      const next = { ...state }
+      if (stillArchived && Array.isArray(next.archivedSessionIds)) next.archivedSessionIds = next.archivedSessionIds.filter(x => !variants.includes(x))
+      if (stillPinned && Array.isArray(next.pinnedSessionIds)) next.pinnedSessionIds = next.pinnedSessionIds.filter(x => !variants.includes(x))
+      await registry.setState(next)
+      removed = true
+    } catch (error) {
+      noteMetaFailure(warnings, 'workspace archive/pin set', error)
+    }
+  } else {
+    noteMetaDegraded(warnings, 'workspace archive/pin set', 'host workspaceRegistry did not clear the session from its archive/pin sets and exposes no setState')
+  }
+  return removed
+}
+
+/** 降级路径：直接写 workspace global（无 registry 时），并显式告警。 */
+async function stripWorkspaceSetsDirect(ctx, variants, warnings, reason) {
+  const ws = workspaceDomain(ctx)
+  if (!ws || !ws.global) return false
+  try {
+    const state = ws.global.get()
+    if (!state || (!Array.isArray(state.archivedSessionIds) && !Array.isArray(state.pinnedSessionIds))) return false
+    const next = { ...state }
+    let changed = false
+    if (Array.isArray(next.archivedSessionIds)) {
+      const filtered = next.archivedSessionIds.filter(x => !variants.includes(x))
+      if (filtered.length !== next.archivedSessionIds.length) {
+        next.archivedSessionIds = filtered
+        changed = true
+      }
+    }
+    if (Array.isArray(next.pinnedSessionIds)) {
+      const filtered = next.pinnedSessionIds.filter(x => !variants.includes(x))
+      if (filtered.length !== next.pinnedSessionIds.length) {
+        next.pinnedSessionIds = filtered
+        changed = true
+      }
+    }
+    if (!changed) return false
+    await ws.global.set(next)
+    noteMetaDegraded(warnings, 'workspace archive/pin set', `${reason}; wrote the workspace global state directly`)
+    return true
+  } catch (error) {
+    noteMetaFailure(warnings, 'workspace global state', error)
+    return false
+  }
+}
+
 async function stripMetadata(ctx, sessionId, meta, warnings = []) {
   const variants = sessionIdVariants(sessionId)
   const table = projectionTable(ctx)
@@ -336,48 +650,27 @@ async function stripMetadata(ctx, sessionId, meta, warnings = []) {
     }
   }
 
-  const ws = workspaceDomain(ctx)
-  if (ws && typeof ws.table === 'function') {
-    let workspaces = null
-    try {
-      workspaces = ws.table('workspaces')
-    } catch (error) {
-      noteMetaFailure(warnings, 'workspace membership', error)
+  const workspaceIds = Array.isArray(meta.workspaceIds) ? meta.workspaceIds.filter(id => typeof id === 'string' && id) : []
+  const registry = workspaceRegistryOf(ctx)
+  if (registry) {
+    // 0.80.2：0.3/0.4 registry 的内存实体快照不会随直接写表更新 —— 成员/集合优先
+    // 走官方 API（detachSession / unarchiveSession / unpinSession），不再直写
+    // workspace 域，否则侧栏幽灵行 + 下一次宿主 mutation 覆盖。
+    const via = await detachMembershipViaRegistry(registry, variants, workspaceIds, warnings)
+    if (!via.handled) {
+      await detachMembershipDirect(
+        ctx, variants, workspaceIds, warnings,
+        'host workspaceRegistry does not expose a usable detachSession for every workspace',
+        via.fallback,
+      )
     }
-    if (workspaces && typeof workspaces.entries === 'function') {
-      // 0.52.1（disk-audit）：旧实现用一个 try 包住整个循环并静默吞错 —— 某一条
-      // workspace 记录更新失败时「会话文件已搬走、成员却还在」，UI 上就是
-      // 「workspace 里有会话、磁盘没有」的幽灵行，而且响应里连 warning 都没有。
-      // 逐条收集，失败可见（语义仍不阻断：文件已经搬走，元数据可由宿主重建）。
-      try {
-        for (const [wid, rec] of workspaces.entries()) {
-          if (!rec || !Array.isArray(rec.sessionIds)) continue
-          const next = rec.sessionIds.filter(x => !variants.includes(x))
-          if (next.length === rec.sessionIds.length) continue
-          try {
-            await workspaces.put(wid, { ...rec, sessionIds: next })
-          } catch (error) {
-            noteMetaFailure(warnings, `workspace ${wid} membership`, error)
-          }
-        }
-      } catch (error) {
-        noteMetaFailure(warnings, 'workspace membership', error)
-      }
-    }
+    await stripWorkspaceSetsViaRegistry(registry, variants, warnings)
+    return
   }
-  if (ws && ws.global) {
-    try {
-      const state = ws.global.get()
-      if (state && (Array.isArray(state.archivedSessionIds) || Array.isArray(state.pinnedSessionIds))) {
-        const next = { ...state }
-        if (Array.isArray(next.archivedSessionIds)) next.archivedSessionIds = next.archivedSessionIds.filter(x => !variants.includes(x))
-        if (Array.isArray(next.pinnedSessionIds)) next.pinnedSessionIds = next.pinnedSessionIds.filter(x => !variants.includes(x))
-        await ws.global.set(next)
-      }
-    } catch (error) {
-      noteMetaFailure(warnings, 'workspace global state', error)
-    }
-  }
+  // legacy/degraded：宿主没有 workspaceRegistry（或隔离 fiber 拿不到）时才直写域表，
+  // 并显式回报降级告警。0.52.1（disk-audit）逐条收集失败，不静默吞错。
+  await detachMembershipDirect(ctx, variants, workspaceIds, warnings, 'host workspaceRegistry service is unavailable')
+  await stripWorkspaceSetsDirect(ctx, variants, warnings, 'host workspaceRegistry service is unavailable')
 }
 
 async function stripProjection(ctx, sessionId, meta, warnings = []) {
@@ -412,12 +705,98 @@ async function restoreProjection(ctx, sessionId, meta, warnings = []) {
   }
 }
 
+/**
+ * 通过官方 `workspace.attachSession` 恢复成员关系（幂等；已在成员里则跳过）。
+ * @returns {{handled:boolean, restored:boolean, fallback:Set<string>}} 无 attachSession
+ *   的 workspace id 交给降级直写。
+ */
+async function attachMembershipViaRegistry(registry, variants, workspaceIds, warnings) {
+  const fallback = new Set()
+  let restored = false
+  if (!registryHasMembershipApi(registry)) {
+    for (const wid of workspaceIds) fallback.add(wid)
+    return { handled: false, restored, fallback }
+  }
+  const entities = workspaceEntitiesFor(registry, variants, workspaceIds)
+  const byId = new Map()
+  for (const entity of entities) {
+    if (entity && typeof entity.id === 'string' && entity.id !== '') byId.set(entity.id, entity)
+  }
+  for (const wid of workspaceIds) {
+    let entity = byId.get(wid)
+    if (!entity && typeof registry.get === 'function') {
+      try {
+        entity = registry.get(wid)
+      } catch {
+        entity = undefined
+      }
+    }
+    if (!entity) continue
+    if (typeof entity.attachSession !== 'function') {
+      fallback.add(wid)
+      continue
+    }
+    if (workspaceAccounts(entity, variants)) continue
+    let attached = false
+    let lastError = null
+    for (const variant of variants) {
+      try {
+        await entity.attachSession(variant)
+        attached = true
+        break
+      } catch (error) {
+        lastError = error
+      }
+    }
+    if (attached) restored = true
+    else noteMetaFailure(warnings, `workspace ${wid} membership`, lastError || new Error('attachSession failed'))
+  }
+  return { handled: fallback.size === 0, restored, fallback }
+}
+
+/** 降级路径：直接写 workspaces 表恢复成员关系（无 registry/API 时），并显式告警。 */
+async function restoreMembershipDirect(ctx, variants, sessionId, workspaceIds, warnings, reason, onlyIds = null) {
+  const ws = workspaceDomain(ctx)
+  const targetIds = Array.isArray(workspaceIds) ? workspaceIds : []
+  const needsFallback = targetIds.some(wid => !onlyIds || onlyIds.has(wid))
+  if (!ws || typeof ws.table !== 'function') {
+    if (needsFallback) noteMetaDegraded(warnings, 'workspace membership', `${reason}; workspace storage domain is unavailable`)
+    return false
+  }
+  try {
+    const workspaces = ws.table('workspaces')
+    let touched = false
+    for (const wid of targetIds) {
+      if (onlyIds && !onlyIds.has(wid)) continue
+      let rec = typeof workspaces.get === 'function' ? workspaces.get(wid) : undefined
+      if (!rec && typeof workspaces.entries === 'function') {
+        for (const [key, value] of workspaces.entries()) {
+          if (key === wid) {
+            rec = value
+            break
+          }
+        }
+      }
+      if (!rec || !Array.isArray(rec.sessionIds)) continue
+      if (rec.sessionIds.some(x => variants.includes(x))) continue
+      await workspaces.put(wid, { ...rec, sessionIds: rec.sessionIds.concat([sessionId]) })
+      touched = true
+    }
+    if (touched) noteMetaDegraded(warnings, 'workspace membership', `${reason}; restored workspace membership directly in the storage domain`)
+    return touched
+  } catch (error) {
+    noteMetaFailure(warnings, 'workspace membership', error)
+    return false
+  }
+}
+
 async function restoreMetadata(ctx, sessionId, meta, warnings = []) {
+  const variants = sessionIdVariants(sessionId)
   const table = projectionTable(ctx)
   if (table && typeof table.put === 'function') {
     // 0.33.7（sec L5）：manifest 是磁盘上的不可信输入，只接受本会话自己的投影键，
     // 防止往 session_projcache 注入别的会话的 key/row。
-    const allowedKeys = new Set(sessionIdVariants(sessionId))
+    const allowedKeys = new Set(variants)
     for (const item of meta.projRows || []) {
       if (!item || typeof item.key !== 'string' || !allowedKeys.has(item.key)) continue
       try {
@@ -427,41 +806,81 @@ async function restoreMetadata(ctx, sessionId, meta, warnings = []) {
       }
     }
   }
-  const ws = workspaceDomain(ctx)
-  if (ws && typeof ws.table === 'function') {
-    try {
-      const workspaces = ws.table('workspaces')
-      for (const wid of meta.workspaceIds || []) {
-        let rec = typeof workspaces.get === 'function' ? workspaces.get(wid) : undefined
-        if (!rec && typeof workspaces.entries === 'function') {
-          for (const [key, value] of workspaces.entries()) {
-            if (key === wid) {
-              rec = value
-              break
-            }
+  const workspaceIds = Array.isArray(meta.workspaceIds) ? meta.workspaceIds.filter(id => typeof id === 'string' && id) : []
+  const registry = workspaceRegistryOf(ctx)
+  if (registry) {
+    const via = await attachMembershipViaRegistry(registry, variants, workspaceIds, warnings)
+    if (!via.handled) {
+      await restoreMembershipDirect(
+        ctx, variants, sessionId, workspaceIds, warnings,
+        'host workspaceRegistry does not expose a usable attachSession for every workspace',
+        via.fallback,
+      )
+    }
+    // 归档 / pin 状态：registry 活跃时只用官方原语（archiveSession/pinSession），
+    // 绝不直接写 workspace global —— 直接写会覆盖宿主内存里的归档/pin 状态。
+    const sets = registryGlobalSets(registry)
+    const archivedNow = Array.isArray(sets.archived) && sets.archived.some(x => variants.includes(x))
+    const pinnedNow = Array.isArray(sets.pinned) && sets.pinned.some(x => variants.includes(x))
+    if (meta.archived && !archivedNow) {
+      if (typeof registry.archiveSession === 'function') {
+        let done = false
+        let lastError = null
+        for (const variant of variants) {
+          try {
+            await registry.archiveSession(variant)
+            done = true
+            break
+          } catch (error) {
+            lastError = error
           }
         }
-        if (!rec || !Array.isArray(rec.sessionIds)) continue
-        if (!rec.sessionIds.includes(sessionId)) {
-          await workspaces.put(wid, { ...rec, sessionIds: rec.sessionIds.concat([sessionId]) })
-        }
+        if (!done) noteMetaFailure(warnings, 'workspace archive set', lastError || new Error('archiveSession failed'))
+      } else {
+        noteMetaDegraded(warnings, 'workspace archive set', 'host workspaceRegistry does not expose archiveSession; archived state was not restored')
       }
-    } catch (error) {
-      noteMetaFailure(warnings, 'workspace membership', error)
     }
+    if (meta.pinned && !meta.archived && !archivedNow && !pinnedNow) {
+      if (typeof registry.pinSession === 'function') {
+        let done = false
+        let lastError = null
+        for (const variant of variants) {
+          try {
+            await registry.pinSession(variant)
+            done = true
+            break
+          } catch (error) {
+            lastError = error
+          }
+        }
+        if (!done) noteMetaFailure(warnings, 'workspace pin set', lastError || new Error('pinSession failed'))
+      } else {
+        noteMetaDegraded(warnings, 'workspace pin set', 'host workspaceRegistry does not expose pinSession; pinned state was not restored')
+      }
+    }
+    return
   }
+  // 无 registry：legacy 直写（并显式告警降级）。
+  await restoreMembershipDirect(ctx, variants, sessionId, workspaceIds, warnings, 'host workspaceRegistry service is unavailable')
+  const ws = workspaceDomain(ctx)
   if (ws && ws.global) {
     try {
       const state = ws.global.get()
       if (state) {
         const next = { ...state }
+        let changed = false
         if (meta.archived && Array.isArray(next.archivedSessionIds) && !next.archivedSessionIds.includes(sessionId)) {
           next.archivedSessionIds = next.archivedSessionIds.concat([sessionId])
+          changed = true
         }
         if (meta.pinned && Array.isArray(next.pinnedSessionIds) && !next.pinnedSessionIds.includes(sessionId)) {
           next.pinnedSessionIds = next.pinnedSessionIds.concat([sessionId])
+          changed = true
         }
-        await ws.global.set(next)
+        if (changed) {
+          await ws.global.set(next)
+          noteMetaDegraded(warnings, 'workspace archive/pin set', 'host workspaceRegistry service is unavailable; wrote the workspace global state directly')
+        }
       }
     } catch (error) {
       noteMetaFailure(warnings, 'workspace global state', error)
@@ -481,7 +900,7 @@ async function restoreMetadata(ctx, sessionId, meta, warnings = []) {
  * @returns {void}
  */
 function moveDir(src, dst) {
-  fs.mkdirSync(path.dirname(dst), { recursive: true })
+  fs.mkdirSync(path.dirname(dst), { recursive: true, mode: 0o700 })
   try {
     fs.renameSync(src, dst)
     return
@@ -516,17 +935,48 @@ function moveDir(src, dst) {
  * @returns {void}
  * @throws {OpsError} 磁盘满/无权限/IO 错误（带恢复建议）
  */
+function writeAllFd(fd, text) {
+  const buffer = Buffer.from(text, 'utf8')
+  let offset = 0
+  while (offset < buffer.length) {
+    const written = fs.writeSync(fd, buffer, offset, buffer.length - offset)
+    if (written === 0) {
+      const error = new Error('short write writing the trash manifest (0 bytes)')
+      error.code = 'EIO'
+      throw error
+    }
+    offset += written
+  }
+}
+
 function writeManifest(dir, manifest) {
+  assertTrashRootUsable('write the trash manifest')
   const tmp = path.join(dir, 'manifest.json.tmp')
   const target = path.join(dir, 'manifest.json')
   try {
-    fs.mkdirSync(dir, { recursive: true })
-    const fd = fs.openSync(tmp, 'w')
+    fs.mkdirSync(dir, { recursive: true, mode: 0o700 })
+    if (process.platform !== 'win32') {
+      try {
+        fs.chmodSync(dir, 0o700)
+      } catch (error) {
+        if (!(error && error.code === 'ENOENT')) throw error
+      }
+    }
+    // O_NOFOLLOW：预置的 manifest.json.tmp symlink 不得把写入引向外部文件；
+    // 0600 + fchmod 收紧权限；目录已存在（manifest.json.tmp 是目录）时按原行为失败。
+    const flags =
+      fs.constants.O_WRONLY |
+      fs.constants.O_CREAT |
+      fs.constants.O_TRUNC |
+      (fs.constants.O_NOFOLLOW || 0)
+    let fd
     try {
-      fs.writeSync(fd, JSON.stringify(manifest, null, 2))
+      fd = fs.openSync(tmp, flags, 0o600)
+      fs.fchmodSync(fd, 0o600)
+      writeAllFd(fd, JSON.stringify(manifest, null, 2))
       fs.fsyncSync(fd)
     } finally {
-      fs.closeSync(fd)
+      if (fd !== undefined) fs.closeSync(fd)
     }
     fs.renameSync(tmp, target)
   } catch (error) {
@@ -559,33 +1009,110 @@ function assertTrashId(trashId) {
  * srv-audit D10：旧实现 `readManifest` 对损坏清单抛 500，`listTrash` 却用 `continue`
  * 吞掉 → 条目永久隐身且无法 purge；purge 自身也因 500 无法清理。三个调用方统一用
  * `{ corrupt: true }` 分支处理损坏条目（按目录名可见 / 可清）。
+ * 可解析但缺少必需字段（sessionId / 单目录 rel 等）的清单同样归入 corrupt，
+ * 避免 `{}` 之类的对象渗入 `withSessionLock(undefined)` 或恢复/清理路径。
+ * 条目根与 manifest 均用 lstat 校验：symlink 条目根视为不存在（404），
+ * manifest 非普通文件按损坏处理（不跟随链接读取）。
  * @param {string} trashId 回收站条目名（必须匹配 TRASH_ID_RE）
- * @returns {{manifest: object} | {corrupt: true}} 清单，或「清单不可用」标记
+ * @returns {{manifest: object} | {corrupt: true, reason?: string}} 清单，或「清单不可用」标记
  * @throws {OpsError} 条目目录不存在时 404
  */
 function readManifestEntry(trashId) {
   assertTrashId(trashId)
+  assertTrashRootUsable('read the trash entry')
   const root = path.join(trashRoot(), trashId)
-  let raw
+  let rootStat
   try {
-    raw = fs.readFileSync(path.join(root, 'manifest.json'), 'utf8')
+    rootStat = fs.lstatSync(root)
   } catch {
-    let dirPresent = false
-    try {
-      dirPresent = fs.lstatSync(root).isDirectory()
-    } catch {
-      dirPresent = false
+    throw new OpsError('trash entry not found', 404)
+  }
+  if (!rootStat.isDirectory() || rootStat.isSymbolicLink()) throw new OpsError('trash entry not found', 404)
+  let raw
+  let fd
+  try {
+    const manifestPath = path.join(root, 'manifest.json')
+    // O_NOFOLLOW + fstat 封住 lstat→readFile 的 symlink 替换窗口；有界读取防止超大清单占内存。
+    // O_NONBLOCK：manifest 被换成 FIFO 时不能让同步 open 永久阻塞（旧 lstat 预检
+    // 会拒绝非普通文件，去掉预检后必须由打开标志兜住）。
+    fd = fs.openSync(
+      manifestPath,
+      fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW || 0) | (fs.constants.O_NONBLOCK || 0),
+    )
+    const manifestStat = fs.fstatSync(fd)
+    if (!manifestStat.isFile() || manifestStat.size > MAX_MANIFEST_BYTES) return { corrupt: true }
+    const chunks = []
+    let total = 0
+    const buffer = Buffer.allocUnsafe(8192)
+    for (;;) {
+      const n = fs.readSync(fd, buffer, 0, buffer.length, null)
+      if (n === 0) break
+      total += n
+      if (total > MAX_MANIFEST_BYTES) return { corrupt: true }
+      chunks.push(Buffer.from(buffer.subarray(0, n)))
     }
-    if (!dirPresent) throw new OpsError('trash entry not found', 404)
+    raw = Buffer.concat(chunks, total).toString('utf8')
+  } catch {
     return { corrupt: true }
+  } finally {
+    if (fd !== undefined) {
+      try { fs.closeSync(fd) } catch { /* best effort */ }
+    }
   }
   try {
     const parsed = JSON.parse(raw)
-    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) return { manifest: parsed }
+    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+      if (!isSessionId(parsed.sessionId)) return { corrupt: true, reason: 'its sessionId is not a session id' }
+      const state = typeof parsed.state === 'string' && parsed.state ? parsed.state : 'trashed'
+      // 旧版 pending-move 清单可能省略 dirs（恢复只需 unarchive）；其它状态必须
+      // 描述唯一会话目录，dirs 一出现就必须合法。
+      if (parsed.dirs !== undefined || state !== 'pending-move') {
+        const problem = manifestTargetProblem(parsed)
+        if (problem) return { corrupt: true, reason: problem }
+      }
+      return { manifest: parsed }
+    }
   } catch {
     /* 落到损坏分支 */
   }
   return { corrupt: true }
+}
+
+/**
+ * 校验清单的目标目录形状（sessionId + 唯一 rel 目录）。
+ * @param {object} manifest 回收站清单
+ * @returns {string|null} 问题原因；合法时 null
+ */
+function manifestTargetProblem(manifest) {
+  if (!manifest || typeof manifest !== 'object' || Array.isArray(manifest)) {
+    return 'it does not describe exactly one session directory'
+  }
+  if (!isSessionId(manifest.sessionId)) return 'its sessionId is not a session id'
+  if (!Array.isArray(manifest.dirs) || manifest.dirs.length !== 1) {
+    return 'it does not describe exactly one session directory'
+  }
+  const dir = manifest.dirs[0]
+  const raw = dir && typeof dir === 'object' ? dir.rel : null
+  if (typeof raw !== 'string' || raw.length === 0 || path.isAbsolute(raw)) {
+    return 'its directory entry is not a relative path'
+  }
+  const parts = raw.split(/[\\/]+/)
+  if (parts.length !== 2 || parts.some(part => !part || part === '.' || part === '..')) {
+    return 'its directory entry is not <project>/<session>'
+  }
+  const projectProblem = manifestSegmentProblem(parts[0], 'project')
+  if (projectProblem) return projectProblem
+  const sessionProblem = manifestSegmentProblem(parts[1], 'session')
+  if (sessionProblem) return sessionProblem
+  if (!sessionIdVariants(manifest.sessionId).includes(parts[1])) {
+    return 'its directory entry does not match its sessionId'
+  }
+  const root = path.resolve(sessionsRoot())
+  const target = path.join(root, ...parts)
+  if (!target.startsWith(root + path.sep)) {
+    return 'its directory entry escapes the sessions root'
+  }
+  return null
 }
 
 /**
@@ -606,7 +1133,21 @@ function agentRunning(ctx, sessionId) {
   const agents = serviceOf(ctx, 'agents')
   if (!agents || typeof agents.get !== 'function') return false
   for (const variant of sessionIdVariants(sessionId)) {
-    const agent = agents.get(variant)
+    let agent
+    try {
+      agent = agents.get(variant)
+    } catch (error) {
+      // 0.80.18：宿主 agents 服务异常时无法判断会话是否在运行；保守拒绝删除
+      // （409），绝不把未知状态当成 idle 去搬/删可能正在写入的会话。
+      console.warn(
+        '[message-ops] agents.get failed while checking running state:',
+        String((error && error.message) || error),
+      )
+      throw new OpsError(
+        'session running state could not be verified because the agents service failed; retry once the host is healthy',
+        409,
+      )
+    }
     if (agent && agent.status === 'running') return true
   }
   return false
@@ -643,12 +1184,73 @@ function liveSessionId(ctx, sessionId) {
   return null
 }
 
+/** registry 是否支持不派发 `workspace/session-archived` 的墓碑归档（0.3/0.4 的 setState 原语）。 */
+function canQuietArchive(registry) {
+  if (!registry || typeof registry.requireState !== 'function' || typeof registry.setState !== 'function') return false
+  try {
+    const state = registry.requireState()
+    return !!state && Array.isArray(state.archivedSessionIds) && Array.isArray(state.pinnedSessionIds)
+  } catch {
+    return false
+  }
+}
+
+/**
+ * 0.80.7：回收站墓碑归档（不派发 `workspace/session-archived`）。
+ *
+ * 0.4 `dsh-experimental-worktree` 的 `WorktreeReclamation` 监听该事件，默认
+ * `retainOnArchive=false` 时会 `git worktree remove` 会话自己创建且干净、
+ * 未被其他未归档会话引用的 checkout。回收站删除 / 级联预归档 / live
+ * pending-move 只是把 archived 集合当「可见性墓碑」（恢复时 unarchive），
+ * 不是用户主动归档：触发清理会误删用户 worktree（分支虽保留，目录与未提交
+ * 以外的文件状态丢失）。这里按 0.3/0.4 `archiveSession` 的持久化语义
+ * （workspace/session-activity 活动检查、加入 archived 集合、清 pin、经
+ * `setState` 写回内存与存储、串行在 registry 操作队列上）写墓碑，仅省略
+ * 归档后续事件派发。
+ * @param {object} ctx 插件上下文
+ * @param {object} registry workspace registry
+ * @param {string} variant 会话 id（已按宿主拼写）
+ * @returns {Promise<void>}
+ */
+async function quietArchiveVariant(ctx, registry, variant) {
+  const perform = async () => {
+    const state = registry.requireState()
+    if (state.archivedSessionIds.includes(variant)) return
+    // 与官方 archiveSession 一致：只接受宿主认识的 id 拼写。缺少这一步时裸 uuid
+    // 会写进归档集，但 0.4 workspace feed 的 sessionIds 是 `session-<uuid>`，
+    // 会话不会被隐藏、清 pin 也对不上；抛错让 archiveByVariant 尝试另一拼写。
+    if (typeof registry.sessionKnown === 'function' && !(await registry.sessionKnown(variant))) {
+      const err = new Error(`cannot archive session '${variant}': unknown session`)
+      err.name = 'WorkspaceUnknownSessionError'
+      throw err
+    }
+    if (ctx && typeof ctx.waterfall === 'function') {
+      const activity = await ctx.waterfall('workspace/session-activity', { sessionId: variant }, () => Promise.resolve([]))
+      if (Array.isArray(activity) && activity.length > 0) {
+        const kinds = activity.map(entry => (entry && typeof entry.kind === 'string' ? entry.kind : 'active')).join(', ')
+        throw new Error(`cannot archive session '${variant}': the session is active (${kinds})`)
+      }
+    }
+    const current = registry.requireState()
+    if (current.archivedSessionIds.includes(variant)) return
+    await registry.setState({
+      ...current,
+      archivedSessionIds: [...current.archivedSessionIds, variant],
+      pinnedSessionIds: current.pinnedSessionIds.filter(id => id !== variant),
+    })
+  }
+  if (typeof registry.enqueueOperation === 'function') await registry.enqueueOperation(perform)
+  else await perform()
+}
+
 /** 用两种拼写尝试 archive（宿主 id 可能是裸 uuid 或 session- 前缀）。 */
-async function archiveByVariant(registry, sessionId) {
+async function archiveByVariant(registry, sessionId, ctx) {
+  const quiet = canQuietArchive(registry)
   let lastError = null
   for (const variant of sessionIdVariants(sessionId)) {
     try {
-      await registry.archiveSession(variant)
+      if (quiet) await quietArchiveVariant(ctx, registry, variant)
+      else await registry.archiveSession(variant)
       return variant
     } catch (err) {
       lastError = err
@@ -684,7 +1286,7 @@ function isArchivedByVariant(registry, variants) {
  * @param {string} sessionId 会话 id（任一拼写）
  * @returns {Promise<string>} 实际生效的拼写
  */
-async function unarchiveByVariant(registry, sessionId) {
+export async function unarchiveByVariant(registry, sessionId) {
   const variants = sessionIdVariants(sessionId)
   const archived = (() => {
     try {
@@ -720,6 +1322,173 @@ async function unarchiveByVariant(registry, sessionId) {
   )
 }
 
+/** 把 archiveSession 的宿主拒绝统一映射成 409（与既有响应文案/码一致）。 */
+function archiveFailureError(err) {
+  if (err) console.warn('[message-ops] archive failed:', String((err && err.message) || err))
+  return new OpsError(
+    'archive failed: the host refused to archive the session — it still has active work (a running turn, subagent, job or schedule); ' +
+      'stop that work, then retry — restart the dsh host if it persists',
+    409,
+  )
+}
+
+/** 宿主是否仍把会话记为 pinned（getter/requireState 都读不到时返回 null）。 */
+function isPinnedByVariant(registry, variants) {
+  try {
+    const pinned = registry.pinnedSessionIds
+    if (Array.isArray(pinned)) return variants.some(v => pinned.includes(v))
+  } catch {
+    /* getter 未就绪 */
+  }
+  try {
+    const state = typeof registry.requireState === 'function' ? registry.requireState() : null
+    if (state && Array.isArray(state.pinnedSessionIds)) return variants.some(v => state.pinnedSessionIds.includes(v))
+  } catch {
+    /* registry 未启动 */
+  }
+  return null
+}
+
+/**
+ * live 会话是否具备可用的内存摘除原语（与 detachLiveSession 同口径 feature-detect，
+ * 但不实际摘除）：用于在删除子代理 / 不可逆操作前预检根会话降级。
+ * @param {object} ctx 插件上下文
+ * @param {string} sessionId 会话 id
+ * @returns {boolean} 非 live 或具备摘除能力时为 true
+ */
+function canDetachLiveSession(ctx, sessionId) {
+  if (liveSessionId(ctx, sessionId) === null) return true
+  const sessions = serviceOf(ctx, 'sessions')
+  if (!sessions) return false
+  const store = sessions.store
+  if (!store || typeof store.get !== 'function') return false
+  if (typeof sessions.detachEntered !== 'function' && typeof store.delete !== 'function') return false
+  for (const variant of sessionIdVariants(sessionId)) {
+    let entry
+    try {
+      entry = store.get(variant)
+    } catch {
+      continue
+    }
+    if (entry !== undefined && entry !== null) return true
+  }
+  return false
+}
+
+/** 预检会话目录是否可删（父目录可写 + 目录本身可写），返回首个不可写路径或 null。 */
+function unwritableSessionDir(sessionId) {
+  for (const dir of findAllSessionDirs(sessionId)) {
+    const parent = path.dirname(dir.dir)
+    try {
+      fs.accessSync(parent, fs.constants.W_OK | fs.constants.X_OK)
+      fs.accessSync(dir.dir, fs.constants.R_OK | fs.constants.W_OK | fs.constants.X_OK)
+    } catch (error) {
+      return `${dir.dir} (${error && error.code ? error.code : 'not writable'})`
+    }
+  }
+  return null
+}
+
+/** 回滚级联删除前的根 archive 预归档：仅撤销本次新增的归档，并尽力恢复原 pin。 */
+async function rollbackRootArchive(registry, sessionId, preArchived, meta) {
+  if (!preArchived || preArchived.wasArchived) return
+  const variants = sessionIdVariants(sessionId)
+  try {
+    if (isArchivedByVariant(registry, variants) === true) await unarchiveByVariant(registry, sessionId)
+    if (meta && meta.pinned && isPinnedByVariant(registry, variants) !== true && typeof registry.pinSession === 'function') {
+      await registry.pinSession(preArchived.variant)
+    }
+  } catch (error) {
+    console.warn('[message-ops] rollback of pre-archived root failed:', String((error && error.message) || error))
+  }
+}
+
+/**
+ * 级联删除根会话的可拒绝性预检（删除任何子代理之前调用）。
+ *
+ * - `mode:'trash'`：校验根存在/唯一/未运行/标题、live+无 registry 拒绝，并在
+ *   registry 可用时**先归档根**（archiveSession 失败直接把 409 抛在子代理动之前）；
+ *   返回 `{preArchived, rollback}`，子代理/根后续失败时调用 `rollback()` 恢复原状态。
+ * - `mode:'purge'`：校验根存在/未运行/标题、live 摘除能力与目录可删性；live 且
+ *   无法摘除时返回 `{degraded:true}`（调用方走 UnderLock 得到降级结果，子代理零改动）。
+ * @param {object} ctx 插件上下文
+ * @param {string} sessionId 根会话 id
+ * @param {string} confirmTitle 确认标题
+ * @param {{mode?:'trash'|'purge', skipTitleCheck?:boolean}} [opts] 模式/标题校验开关
+ * @returns {Promise<{preArchived?:{variant:string, wasArchived:boolean}, rollback?:Function, degraded?:boolean}>}
+ */
+export async function preflightCascadeRoot(ctx, sessionId, confirmTitle, opts = {}) {
+  if (!isSessionId(sessionId)) throw new OpsError('invalid sessionId', 400)
+  const mode = opts.mode === 'purge' ? 'purge' : 'trash'
+  const skipTitleCheck = opts.skipTitleCheck === true
+  const rootDirs = findAllSessionDirs(sessionId)
+  const rootRunning = agentRunning(ctx, sessionId)
+  if (mode === 'trash') {
+    if (rootDirs.length === 0) throw new OpsError('session not found', 404)
+    if (rootDirs.length > 1) throw ambiguousSessionError(rootDirs.length)
+    if (rootRunning) throw new OpsError('session is running; stop it first', 409)
+    if (!skipTitleCheck) {
+      const { confirmTitle: expected } = await resolveDeleteConfirmation(ctx, sessionId)
+      if (String(confirmTitle == null ? '' : confirmTitle).trim() !== expected) {
+        throw new OpsError(`title mismatch: type "${expected}" to delete`, 400)
+      }
+    }
+    if (liveSessionId(ctx, sessionId) !== null && !workspaceRegistry(ctx)) {
+      throw new OpsError('session is live and the workspace service is unavailable; restart the host, then delete', 409)
+    }
+    const registry = workspaceRegistry(ctx)
+    if (!registry) return { rollback: async () => {} }
+    const meta = readMetadata(ctx, sessionId)
+    const wasArchived = isArchivedByVariant(registry, sessionIdVariants(sessionId)) === true
+    let variant
+    try {
+      variant = await archiveByVariant(registry, sessionId, ctx)
+    } catch (err) {
+      throw archiveFailureError(err)
+    }
+    const preArchived = { variant, wasArchived }
+    return { preArchived, rollback: () => rollbackRootArchive(registry, sessionId, preArchived, meta) }
+  }
+  if (rootDirs.length === 0 && !rootRunning && liveSessionId(ctx, sessionId) === null) throw new OpsError('session not found', 404)
+  if (rootDirs.length > 1) throw ambiguousSessionError(rootDirs.length)
+  if (rootRunning) throw new OpsError('session is running; stop it first', 409)
+  if (!skipTitleCheck) {
+    const { confirmTitle: expected } = await resolvePurgeConfirmation(ctx, sessionId, rootDirs)
+    if (String(confirmTitle == null ? '' : confirmTitle).trim() !== expected) {
+      throw new OpsError(`title mismatch: type "${expected}" to delete`, 400)
+    }
+  }
+  if (liveSessionId(ctx, sessionId) !== null && !canDetachLiveSession(ctx, sessionId)) {
+    return { degraded: true, rollback: async () => {} }
+  }
+  const blocked = unwritableSessionDir(sessionId)
+  if (blocked) throw new OpsError(`session files could not be removed (${blocked}); nothing was purged`, 500)
+  return { rollback: async () => {} }
+}
+
+/**
+ * 级联子代理删除前预检：运行中 /（purge）live 无法摘除 / 目录不可写都在动任何
+ * 子代理之前拒绝，避免留下半删除或谎言式「nothing was purged」。
+ * @param {object} ctx 插件上下文
+ * @param {string[]} descendants 子代理 id（深先）
+ * @param {{mode?:'trash'|'purge'}} [opts] 删除模式
+ * @returns {void}
+ */
+export function preflightCascadeChildren(ctx, descendants, opts = {}) {
+  const mode = opts.mode === 'purge' ? 'purge' : 'trash'
+  for (const childId of descendants) {
+    if (agentRunning(ctx, childId)) throw new OpsError(`subagent session ${childId} is running; stop it first`, 409)
+  }
+  if (mode !== 'purge') return
+  for (const childId of descendants) {
+    if (liveSessionId(ctx, childId) !== null && !canDetachLiveSession(ctx, childId)) {
+      throw new OpsError(`subagent session ${childId} is still loaded by the host and could not be detached; nothing was purged for this session`, 409)
+    }
+    const blocked = unwritableSessionDir(childId)
+    if (blocked) throw new OpsError(`session files could not be removed (${blocked}); nothing was purged for this session`, 500)
+  }
+}
+
 /**
  * Move one session into the trash. Refuses running sessions and mismatched
  * confirmation titles; the caller must pass the title shown in the UI.
@@ -738,6 +1507,8 @@ export async function deleteSessionToTrash(ctx, sessionId, confirmTitle, opts) {
   // `cascadeOf`，回收站按组恢复；任何一个子代理失败都中止根会话删除。
   // 批量删除/内部级联调用传 `cascade: false`，由调用方自己编排。
   const cascade = !(opts && opts.cascade === false) && !(opts && opts.cascadeOf)
+  const baseOpts = opts ? { ...opts } : {}
+  delete baseOpts.__preArchived
   return withSessionLock(
     sessionId,
     async () => {
@@ -757,7 +1528,14 @@ export async function deleteSessionToTrash(ctx, sessionId, confirmTitle, opts) {
       if (liveSessionId(ctx, sessionId) !== null && !workspaceRegistry(ctx)) {
         throw new OpsError('session is live and the workspace service is unavailable; restart the host, then delete', 409)
       }
-      const descendants = cascade ? cascadeDescendantsOf(sessionId).descendants : []
+      const lineage = cascade ? cascadeDescendantsOf(sessionId) : null
+      if (lineage && lineage.truncated) {
+        throw new OpsError(
+          'session lineage scan was truncated (more than 5000 sessions or nesting deeper than 64); refusing to delete because hidden subagent sessions could be left orphaned — verify the session subtree is complete, then retry',
+          409,
+        )
+      }
+      const descendants = lineage ? lineage.descendants : []
       // 先一次性检查所有子代理都不在运行：避免删掉一部分子代理后才发现另一个在运行，
       // 留下半删除状态。
       for (const childId of descendants) {
@@ -765,28 +1543,72 @@ export async function deleteSessionToTrash(ctx, sessionId, confirmTitle, opts) {
           throw new OpsError(`subagent session ${childId} is running; stop it first`, 409)
         }
       }
-      for (const childId of descendants) {
-        try {
-          await deleteSessionToTrash(ctx, childId, '', {
-            ...opts,
-            cascade: false,
-            cascadeOf: sessionId,
-            skipTitleCheck: true,
-          })
-        } catch (error) {
-          const status = error && Number.isSafeInteger(error.status) ? error.status : 500
-          const message = error && error.message ? error.message : String(error)
-          throw new OpsError(`failed to delete subagent session ${childId}: ${message}`, status)
+      // 0.80.2（atomicity）：删任何子代理前先预检根可拒绝性；有 registry 时先把根
+      // archive（被拒则子代理零改动）。后续子代理/根失败时恢复已移入回收站的子代理并
+      // 回滚根的预归档，保证根失败时子代理零改动。
+      const externalPreArchived = opts && opts.__preArchived
+      let preflight = { preArchived: externalPreArchived || undefined, rollback: async () => {} }
+      if (descendants.length > 0) {
+        if (externalPreArchived) {
+          preflight = {
+            preArchived: externalPreArchived,
+            rollback: async () => {
+              const registry = workspaceRegistry(ctx)
+              if (registry) await rollbackRootArchive(registry, sessionId, externalPreArchived, readMetadata(ctx, sessionId))
+            },
+          }
+        } else {
+          preflight = await preflightCascadeRoot(ctx, sessionId, confirmTitle, { mode: 'trash', skipTitleCheck })
         }
       }
-      const out = await deleteSessionToTrashUnderLock(ctx, sessionId, confirmTitle, opts)
-      return descendants.length > 0 ? { ...out, cascaded: descendants } : out
+      const processedChildren = []
+      try {
+        for (const childId of descendants) {
+          try {
+            const childOut = await deleteSessionToTrash(ctx, childId, '', {
+              ...baseOpts,
+              cascade: false,
+              cascadeOf: sessionId,
+              skipTitleCheck: true,
+            })
+            if (childOut && typeof childOut.trashId === 'string') {
+              processedChildren.push({ sessionId: childId, trashId: childOut.trashId })
+            }
+          } catch (error) {
+            // 子代理目录已不存在（索引与磁盘竞争，或只剩宿主 0.4 的 ~deleting- 残留）：
+            // 没有东西需要连带删除，继续处理根会话；真实删除错误仍 fail-closed。
+            if (error && error.status === 404) continue
+            const status = error && Number.isSafeInteger(error.status) ? error.status : 500
+            const message = error && error.message ? error.message : String(error)
+            throw new OpsError(`failed to delete subagent session ${childId}: ${message}`, status)
+          }
+        }
+        const out = await deleteSessionToTrashUnderLock(ctx, sessionId, confirmTitle, baseOpts, preflight.preArchived || null)
+        return descendants.length > 0 ? { ...out, cascaded: descendants } : out
+      } catch (error) {
+        // 根或某个子代理失败：把已进回收站的子代理恢复回去，再回滚根预归档。
+        const failedRestores = []
+        for (const item of processedChildren.slice().reverse()) {
+          try {
+            await restoreTrash(ctx, item.trashId)
+          } catch {
+            failedRestores.push(item.sessionId)
+          }
+        }
+        if (preflight && typeof preflight.rollback === 'function') await preflight.rollback()
+        if (failedRestores.length > 0) {
+          const base = error && error.message ? error.message : String(error)
+          const status = error && Number.isSafeInteger(error.status) ? error.status : 500
+          throw new OpsError(`${base}; additionally, previously deleted subagent session(s) could not be restored: ${failedRestores.join(', ')}`, status)
+        }
+        throw error
+      }
     },
     opts,
   )
 }
 
-async function deleteSessionToTrashUnderLock(ctx, sessionId, confirmTitle, opts) {
+async function deleteSessionToTrashUnderLock(ctx, sessionId, confirmTitle, opts, preArchived = null) {
   const dirs = findAllSessionDirs(sessionId)
   if (dirs.length === 0) throw new OpsError('session not found', 404)
   // 0.57.0（error-surface）：与 index.js 的 pickSessionDir 共用同一句文案。
@@ -845,27 +1667,29 @@ async function deleteSessionToTrashUnderLock(ctx, sessionId, confirmTitle, opts)
   // 侧栏隐藏 + 当前视图关闭 + 刷新不反弹；不再直接写 workspace.json / global。
   const registry = workspaceRegistry(ctx)
   let archivedVariant = null
+  let archiveWasPreexisting = false
   if (registry) {
-    try {
-      archivedVariant = await archiveByVariant(registry, sessionId)
-    } catch (err) {
+    if (preArchived) {
+      archivedVariant = preArchived.variant
+      archiveWasPreexisting = preArchived.wasArchived === true
+    } else {
+      archiveWasPreexisting = isArchivedByVariant(registry, sessionIdVariants(sessionId)) === true
       try {
-        fs.rmSync(root, { recursive: true, force: true })
-      } catch {
-        /* best effort */
+        archivedVariant = await archiveByVariant(registry, sessionId, ctx)
+      } catch (err) {
+        try {
+          fs.rmSync(root, { recursive: true, force: true })
+        } catch {
+          /* best effort */
+        }
+        // archive 只会因「会话仍有活动」（turn/subagent/job/schedule）被拒；对用户统一
+        // 映射成 409，让他先停掉活动再删。
+        //
+        // 0.57.0（error-surface）：旧文案把宿主原文直接拼进 409 响应体（可能带路径/内部
+        // 标识），且以 `(session still active?)` 的问句形式给出——问句不是下一步。宿主
+        // 原文只进日志，响应体给「为什么 + 怎么办」。
+        throw archiveFailureError(err)
       }
-      // archive 只会因「会话仍有活动」（turn/subagent/job/schedule）被拒；对用户统一
-      // 映射成 409，让他先停掉活动再删。
-      //
-      // 0.57.0（error-surface）：旧文案把宿主原文直接拼进 409 响应体（可能带路径/内部
-      // 标识），且以 `(session still active?)` 的问句形式给出——问句不是下一步。宿主
-      // 原文只进日志，响应体给「为什么 + 怎么办」。
-      if (err) console.warn('[message-ops] archive failed:', String((err && err.message) || err))
-      throw new OpsError(
-        'archive failed: the host refused to archive the session — it still has active work (a running turn, subagent, job or schedule); ' +
-          'stop that work, then retry — restart the dsh host if it persists',
-        409,
-      )
     }
   }
   const live = liveSessionId(ctx, sessionId)
@@ -887,11 +1711,13 @@ async function deleteSessionToTrashUnderLock(ctx, sessionId, confirmTitle, opts)
     } catch (error) {
       // 文件从未搬走，清单也没写成功 → archive 这步必须撤回，否则侧栏隐藏、
       // 回收站里只剩一个无法 restore 的 moving 条目（0.52.1 disk-audit）。
-      try {
-        await unarchiveByVariant(registry, sessionId)
-        if (meta.pinned) await registry.pinSession(archivedVariant)
-      } catch {
-        /* best effort */
+      if (!archiveWasPreexisting) {
+        try {
+          await unarchiveByVariant(registry, sessionId)
+          if (meta.pinned) await registry.pinSession(archivedVariant)
+        } catch {
+          /* best effort */
+        }
       }
       try {
         fs.rmSync(root, { recursive: true, force: true })
@@ -910,7 +1736,7 @@ async function deleteSessionToTrashUnderLock(ctx, sessionId, confirmTitle, opts)
       workspaceIds: meta.workspaceIds,
       archived: true,
       pinned: meta.pinned,
-      ...(warnings.length ? { warnings } : {}),
+      ...(warnings.length ? { warnings: sanitizePublicWarnings(warnings, 'session delete') } : {}),
     }
   }
   let moved = false
@@ -948,7 +1774,7 @@ async function deleteSessionToTrashUnderLock(ctx, sessionId, confirmTitle, opts)
     // 后续写清单失败而目录被回滚回 sessions/，会话文件与元数据都回来了、墓碑却还在：
     // 侧栏隐藏 + 回收站条目已被清掉 = 用户在 UI 上彻底看不到也恢复不了这条会话。
     // 现在只要数据真的回到 sessions/（dataBack），就同步取消 archive（并恢复 pin）。
-    if (archivedVariant && dataBack) {
+    if (archivedVariant && dataBack && !archiveWasPreexisting) {
       try {
         await unarchiveByVariant(registry, sessionId)
         if (meta.pinned) await registry.pinSession(archivedVariant)
@@ -989,7 +1815,7 @@ async function deleteSessionToTrashUnderLock(ctx, sessionId, confirmTitle, opts)
     pinned: meta.pinned,
     // 0.43.1（D15）：会话文件已搬走，但若投影行/工作区成员没清理成功，把原因
     // 明确回给调用方（旧实现全吞，UI 上「删了但列表还在」无法归因）。
-    ...(warnings.length ? { warnings } : {}),
+    ...(warnings.length ? { warnings: sanitizePublicWarnings(warnings, 'session delete') } : {}),
   }
 }
 
@@ -1009,25 +1835,58 @@ async function deleteSessionToTrashUnderLock(ctx, sessionId, confirmTitle, opts)
  * @returns {Promise<void>} 无返回值
  */
 async function purgeExpiredEntry(ctx, sessionId, trashId, now) {
-  await withSessionLock(sessionId, async () => {
+  return withSessionLock(sessionId, async () => {
     let peek
     try {
       peek = readManifestEntry(trashId)
     } catch {
-      return /* 条目在等待锁时已被 restore/purge 处理掉 */
+      return 'removed' /* 条目在等待锁时已被 restore/purge 处理掉 */
     }
     if (peek.corrupt) {
       // 清单损坏时读不出可信状态/期限：交给官方 purge 或损坏分支处理，自动清理不动它。
-      return
+      return 'skipped'
     }
     const fresh = peek.manifest
     const state = typeof fresh.state === 'string' && fresh.state ? fresh.state : 'trashed'
-    if (!AUTO_PURGE_STATES.has(state)) return
-    if (typeof fresh.expiresAt !== 'number' || fresh.expiresAt > now) return
+    if (!AUTO_PURGE_STATES.has(state)) return 'skipped'
+    if (typeof fresh.expiresAt !== 'number' || fresh.expiresAt > now) return 'skipped'
+    const entryRoot = path.join(trashRoot(), trashId)
+    if (state === 'pending-move' && fresh.purgePending === true) {
+      // 0.80.2：用户已明确「永久删除」的 pending-move 条目过期时，旧实现只删清单，
+      // 会话文件与元数据都留着 —— 永久删除被静默取消。这里按 purge 语义完成：
+      // 文件仍被宿主加载时不能删（保留条目与 purgePending，等重启 sweep）；非 live
+      // 时删 sessions/ 目录 + 宿主元数据 + 清单。
+      if (liveSessionId(ctx, fresh.sessionId) !== null) return 'kept'
+      let targets
+      try {
+        targets = pendingMovePurgeTargets(fresh)
+      } catch (error) {
+        console.warn('[message-ops] expired deferred purge skipped (invalid manifest):', trashId, String((error && error.message) || error))
+        return 'kept'
+      }
+      try {
+        for (const target of targets) fs.rmSync(target, { recursive: true, force: true })
+      } catch (error) {
+        // 删不掉就保留条目，下次过期清理/人工 purge 再试；不能只删清单丢掉意图。
+        console.warn('[message-ops] expired deferred purge failed:', trashId, String((error && error.message) || error))
+        return 'kept'
+      }
+      try {
+        fs.rmSync(entryRoot, { recursive: true, force: true })
+      } catch {
+        return 'kept'
+      }
+      try {
+        await purgeHostMetadata(ctx, fresh)
+      } catch {
+        /* best-effort：自动清理没有响应体可回报，下次人工 purge 无法补救（条目已删） */
+      }
+      return 'removed'
+    }
     try {
-      fs.rmSync(path.join(trashRoot(), trashId), { recursive: true, force: true })
+      fs.rmSync(entryRoot, { recursive: true, force: true })
     } catch {
-      return /* retry next time */
+      return 'kept' /* retry next time */
     }
     if (state === 'trashed') {
       // 0.55.0：文件已随条目永久删除，宿主自有元数据（投影行/工作区成员/archive 集）
@@ -1040,6 +1899,7 @@ async function purgeExpiredEntry(ctx, sessionId, trashId, now) {
         /* best-effort：自动清理没有响应体可回报，下次人工 purge 无法补救（条目已删） */
       }
     }
+    return 'removed'
   })
 }
 
@@ -1057,7 +1917,22 @@ async function purgeExpiredEntry(ctx, sessionId, trashId, now) {
  * @returns {Promise<object[]>} 条目列表（state 区分 trashed / pending-move / moving / corrupt）
  */
 export async function listTrash(ctx, { purgeExpired = false, now = Date.now() } = {}) {
+  assertTrashRootUsable('list trash')
   const root = trashRoot()
+  let rootStat
+  try {
+    rootStat = fs.lstatSync(root)
+  } catch (err) {
+    if (err && err.code === 'ENOENT') return []
+    throw storageError('list trash', 'the trash directory', err)
+  }
+  if (!rootStat.isDirectory() || rootStat.isSymbolicLink()) {
+    const err = Object.assign(
+      new Error(rootStat.isSymbolicLink() ? 'the trash directory is a symbolic link' : 'the trash directory is not a directory'),
+      { code: rootStat.isSymbolicLink() ? 'ELOOP' : 'ENOTDIR' },
+    )
+    throw storageError('list trash', 'the trash directory', err)
+  }
   let names
   try {
     names = fs.readdirSync(root, { withFileTypes: true })
@@ -1072,7 +1947,7 @@ export async function listTrash(ctx, { purgeExpired = false, now = Date.now() } 
   }
   const entries = []
   for (const name of names) {
-    if (!name.isDirectory() || !TRASH_ID_RE.test(name.name)) continue
+    if (!name.isDirectory() || name.isSymbolicLink() || !TRASH_ID_RE.test(name.name)) continue
     const entryPath = path.join(root, name.name)
     let peek
     try {
@@ -1084,12 +1959,14 @@ export async function listTrash(ctx, { purgeExpired = false, now = Date.now() } 
     if (peek.corrupt) {
       const timing = corruptEntryTiming(name.name)
       if (purgeExpired && timing.expiresAt !== null && timing.expiresAt <= now) {
+        let removed = false
         try {
-          fs.rmSync(entryPath, { recursive: true, force: true })
-        } catch {
-          /* retry next time */
+          await purgeCorruptEntry(ctx, name.name)
+          removed = true
+        } catch (error) {
+          console.warn('[message-ops] corrupt trash entry auto-cleanup failed:', name.name, String((error && error.message) || error))
         }
-        continue
+        if (removed) continue
       }
       entries.push({
         trashId: name.name,
@@ -1108,8 +1985,9 @@ export async function listTrash(ctx, { purgeExpired = false, now = Date.now() } 
     if (purgeExpired && AUTO_PURGE_STATES.has(state) && typeof manifest.expiresAt === 'number' && manifest.expiresAt <= now) {
       // 0.52.1（disk-audit）：自动清理必须与 restore/purge 共用会话锁，否则会把
       // 「正在恢复」的唯一副本删掉；决策也在锁内按**重读**的清单重做。
-      await purgeExpiredEntry(ctx, manifest.sessionId, name.name, now)
-      continue
+      // 0.80.2：仍 live 的 purgePending 条目会被保留（outcome='kept'），继续列出。
+      const outcome = await purgeExpiredEntry(ctx, manifest.sessionId, name.name, now)
+      if (outcome !== 'kept') continue
     }
     entries.push({
       trashId: name.name,
@@ -1139,6 +2017,7 @@ export async function listTrash(ctx, { purgeExpired = false, now = Date.now() } 
  * @returns {Promise<{swept: string[]}>} 本次真正删掉的条目 id
  */
 export async function sweepDeferredPurges(ctx) {
+  assertTrashRootUsable('sweep deferred purges')
   const root = trashRoot()
   let names
   try {
@@ -1164,8 +2043,7 @@ export async function sweepDeferredPurges(ctx) {
     if (manifest.purgePending !== true || manifest.state !== 'pending-move') continue
     if (liveSessionId(ctx, manifest.sessionId) !== null) continue
     try {
-      const { target } = restoreTarget(manifest, 'purge')
-      fs.rmSync(target, { recursive: true, force: true })
+      for (const target of pendingMovePurgeTargets(manifest)) fs.rmSync(target, { recursive: true, force: true })
       // 0.68.4（冷启动审计 D1）：启动清扫的 `setTimeout(0)` 常常早于宿主就绪 ——
       // 此时 `storageDomain` / `workspaceRegistry` 取不到，宿主元数据（workspace.json
       // 的 sessionIds/archivedSessionIds、session_projcache 行）就**永远残留**，且随
@@ -1184,7 +2062,9 @@ export async function sweepDeferredPurges(ctx) {
         leftover = [String((error && error.message) || error)]
       }
       // 上限 3 次：永久的「本宿主没有该服务」不该把这个已删会话的条目永久挂在回收站里。
-      const attempts = Number.isSafeInteger(manifest.metaAttempts) ? manifest.metaAttempts : 0
+      // metaAttempts 是磁盘上的不可信字段：数字字符串/畸形值先归一化，避免字符串拼接
+      // （'0' + 1 = '01'）让计数永远到不了上限。
+      const attempts = normalizeMetaAttempts(manifest.metaAttempts)
       if (metadataLeftBehind && attempts + 1 >= 3) {
         console.warn(
           '[message-ops] deferred purge: host metadata could not be cleaned after ' +
@@ -1199,7 +2079,7 @@ export async function sweepDeferredPurges(ctx) {
       }
       if (metadataLeftBehind) {
         try {
-          const retry = { ...manifest, purgePending: true, metaPending: true, metaAttempts: (manifest.metaAttempts || 0) + 1 }
+          const retry = { ...manifest, purgePending: true, metaPending: true, metaAttempts: attempts + 1 }
           writeManifest(path.join(root, name.name), retry)
         } catch {
           /* 清单都写不进去就只剩文件删除，下次启动仍会尝试 */
@@ -1214,6 +2094,21 @@ export async function sweepDeferredPurges(ctx) {
     }
   }
   return { swept, retryNeeded: retryNeeded.size > 0 }
+}
+
+/**
+ * 归一化清单里的 metaAttempts：只接受非负安全整数或十进制数字字符串，
+ * 其余（负值/小数/乱码/NaN）一律按 0 处理，保证重试计数始终是数字且单调递增。
+ * @param {unknown} value 清单里的 metaAttempts
+ * @returns {number} 非负安全整数
+ */
+function normalizeMetaAttempts(value) {
+  if (typeof value === 'number') return Number.isSafeInteger(value) && value > 0 ? value : 0
+  if (typeof value === 'string' && /^\d+$/.test(value.trim())) {
+    const parsed = Number(value.trim())
+    return Number.isSafeInteger(parsed) && parsed > 0 ? parsed : 0
+  }
+  return 0
 }
 
 /**
@@ -1246,33 +2141,261 @@ function corruptManifestError(reason, action) {
  * @throws {OpsError} 409 = 清单形状损坏
  */
 function restoreTarget(manifest, action = 'restore') {
-  if (!manifest || !Array.isArray(manifest.dirs) || manifest.dirs.length !== 1) {
-    throw corruptManifestError('it does not describe exactly one session directory', action)
-  }
-  if (!isSessionId(manifest.sessionId)) {
-    throw corruptManifestError('its sessionId is not a session id', action)
-  }
-  const raw = manifest.dirs[0].rel
-  if (typeof raw !== 'string' || raw.length === 0 || path.isAbsolute(raw)) {
-    throw corruptManifestError('its directory entry is not a relative path', action)
-  }
-  const parts = raw.split(/[\\/]+/)
-  if (parts.length !== 2 || parts.some(part => !part || part === '.' || part === '..')) {
-    throw corruptManifestError('its directory entry is not <project>/<session>', action)
-  }
-  if (!sessionIdVariants(manifest.sessionId).includes(parts[1])) {
-    throw corruptManifestError('its directory entry does not match its sessionId', action)
-  }
+  const problem = manifestTargetProblem(manifest)
+  if (problem) throw corruptManifestError(problem, action)
+  const parts = manifest.dirs[0].rel.split(/[\\/]+/)
   const root = path.resolve(sessionsRoot())
   const target = path.join(root, ...parts)
-  if (!target.startsWith(root + path.sep)) {
-    throw corruptManifestError('its directory entry escapes the sessions root', action)
-  }
   return { rel: path.join(...parts), target }
+}
+
+/**
+ * 检查 sessions 根下的目标路径不会沿 symlink 逃逸到根外：根与父级分量必须是
+ * 真实目录（或尚不存在，由 moveDir 新建），目标本身存在时必须是真实目录。
+ * @param {string} target sessions 根内的绝对路径（来自已校验的清单）
+ * @returns {string|null} 问题原因（不含路径）；安全时 null
+ */
+function sessionsPathEscapeProblem(target) {
+  const root = path.resolve(sessionsRoot())
+  const rel = path.relative(root, target)
+  if (!rel || rel === '..' || rel.startsWith('..' + path.sep) || path.isAbsolute(rel)) {
+    return 'the target path escapes the sessions root'
+  }
+  let rootStat
+  try {
+    rootStat = fs.lstatSync(root)
+  } catch (error) {
+    if (error && error.code === 'ENOENT') return null
+    return 'the sessions directory layout could not be verified'
+  }
+  if (!rootStat.isDirectory() || rootStat.isSymbolicLink()) return 'the sessions directory is not a real directory'
+  const parts = rel.split(path.sep)
+  let current = root
+  for (const part of parts.slice(0, -1)) {
+    current = path.join(current, part)
+    let st
+    try {
+      st = fs.lstatSync(current)
+    } catch (error) {
+      if (error && error.code === 'ENOENT') return null
+      return 'the sessions directory layout could not be verified'
+    }
+    if (!st.isDirectory() || st.isSymbolicLink()) return 'the sessions directory path contains a symbolic link or non-directory'
+  }
+  let targetStat
+  try {
+    targetStat = fs.lstatSync(target)
+  } catch (error) {
+    if (error && error.code === 'ENOENT') return null
+    return 'the session directory layout could not be verified'
+  }
+  if (targetStat.isSymbolicLink()) return 'the session directory path is a symbolic link'
+  if (!targetStat.isDirectory()) return 'the session directory path is not a directory'
+  return null
+}
+
+/**
+ * pending-move 条目要删除的会话目录：
+ *   · 清单 dirs 合法 → 只删清单指向的那一个目录；
+ *   · 旧版清单省略 dirs（恢复只需 unarchive）→ 按合法 sessionId 从 sessions 根定位，
+ *     多目录仍按歧义拒绝（不猜），找不到则没有需要删的文件；
+ *   · 其它畸形形状 → 维持原 corrupt 409（不根据不可信字段删文件）。
+ * @param {object} manifest 回收站清单
+ * @returns {string[]} 绝对会话目录列表
+ */
+function pendingMovePurgeTargets(manifest) {
+  let targets
+  if (manifestTargetProblem(manifest) === null) {
+    targets = [restoreTarget(manifest, 'purge').target]
+  } else if (manifest && manifest.dirs === undefined && manifest.state === 'pending-move' && isSessionId(manifest.sessionId)) {
+    const dirs = findAllSessionDirs(manifest.sessionId)
+    if (dirs.length > 1) throw ambiguousSessionError(dirs.length)
+    targets = dirs.map(dir => dir.dir)
+  } else {
+    // 走到 restoreTarget 的 corrupt 分支（保留既有文案/状态码）。
+    restoreTarget(manifest, 'purge')
+    return []
+  }
+  for (const target of targets) {
+    const problem = sessionsPathEscapeProblem(target)
+    if (problem) {
+      throw new OpsError(
+        `session files could not be removed: ${problem}; refusing to touch anything outside the sessions root — ` +
+          'remove or rename the linked entry under the dsh data directory, then retry',
+        409,
+      )
+    }
+  }
+  return targets
 }
 
 /** 会话日志文件名（与 `session-file.findSessionDirs` 的探测序列同源）。 */
 const SESSION_LOG_NAMES = ['session.v4.jsonl.zstd', 'session.v3.jsonl.zstd', 'session.jsonl.zstd']
+
+/**
+ * 损坏/畸形条目里尽量恢复 sessionId 与 workspaceIds（用于清理宿主元数据）。
+ * 来源优先级：可解析清单里的合法 sessionId → 载荷目录/日志 header → 清单 dirs 末段。
+ * 只读取，不修改任何文件。
+ * @param {string} trashId 回收站条目名
+ * @returns {{sessionId: string|null, workspaceIds: string[], title: string|null}}
+ */
+function recoverCorruptEntryInfo(trashId) {
+  const entryRoot = path.join(trashRoot(), trashId)
+  let sessionId = null
+  let workspaceIds = []
+  let title = null
+  let manifestDirSessionId = null
+  let state = null
+  let problem = null
+  if (!isRealDirectory(entryRoot)) return { sessionId, workspaceIds, title, state, problem }
+  try {
+    const manifestPath = path.join(entryRoot, 'manifest.json')
+    const manifestStat = fs.lstatSync(manifestPath)
+    if (!manifestStat.isFile() || manifestStat.isSymbolicLink()) throw new Error('manifest is not a regular file')
+    const parsed = JSON.parse(fs.readFileSync(manifestPath, 'utf8'))
+    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+      if (typeof parsed.state === 'string' && parsed.state) state = parsed.state
+      if (isSessionId(parsed.sessionId)) sessionId = parsed.sessionId
+      if (Array.isArray(parsed.workspaceIds)) {
+        workspaceIds = parsed.workspaceIds.filter(id => typeof id === 'string' && id !== '')
+      }
+      if (typeof parsed.title === 'string' && parsed.title.trim()) title = parsed.title.trim()
+      if (Array.isArray(parsed.dirs) && parsed.dirs.length === 1) {
+        const raw = parsed.dirs[0] && parsed.dirs[0].rel
+        if (typeof raw === 'string') {
+          const parts = raw.split(/[\\/]+/)
+          const candidate = parts[parts.length - 1]
+          if (isSessionId(candidate)) manifestDirSessionId = candidate
+        }
+      }
+      if (state === 'pending-move') problem = manifestTargetProblem(parsed)
+    }
+  } catch {
+    /* 清单不可读：继续尝试载荷 */
+  }
+  if (!sessionId) {
+    const dataRoot = path.join(entryRoot, 'data')
+    let pathCandidate = null
+    let headerCandidate = null
+    let slugs = []
+    try {
+      slugs = isRealDirectory(dataRoot) ? fs.readdirSync(dataRoot, { withFileTypes: true }) : []
+    } catch {
+      /* 没有载荷目录 */
+    }
+    for (const slug of slugs) {
+      if (!slug.isDirectory() || slug.isSymbolicLink()) continue
+      const slugDir = path.join(dataRoot, slug.name)
+      if (!isRealDirectory(slugDir)) continue
+      let entries = []
+      try {
+        entries = fs.readdirSync(slugDir, { withFileTypes: true })
+      } catch {
+        continue
+      }
+      for (const entry of entries) {
+        if (!entry.isDirectory() || entry.isSymbolicLink()) continue
+        if (!pathCandidate && isSessionId(entry.name)) pathCandidate = entry.name
+        if (headerCandidate) continue
+        const sessionDir = path.join(slugDir, entry.name)
+        for (const logName of SESSION_LOG_NAMES) {
+          const logPath = path.join(sessionDir, logName)
+          try {
+            const st = fs.lstatSync(logPath)
+            if (!st.isFile() || st.isSymbolicLink()) continue
+            const header = readSessionHeader(logPath)
+            if (header && isSessionId(header.id)) {
+              headerCandidate = header.id
+              break
+            }
+          } catch {
+            /* 探测下一个日志文件名 */
+          }
+        }
+      }
+    }
+    sessionId = headerCandidate || pathCandidate || manifestDirSessionId
+  }
+  return { sessionId, workspaceIds, title, state, problem }
+}
+
+/**
+ * 删除一个损坏条目并尽量清理宿主元数据（调用方已持有或不需要会话锁）。
+ * @param {object} ctx 插件上下文
+ * @param {string} trashId 回收站条目名
+ * @param {{sessionId:string|null, workspaceIds:string[]}} info 恢复出的条目信息
+ * @returns {Promise<{ok:true, trashId:string, corrupt:true, warnings?:string[]}>}
+ */
+async function purgeCorruptEntryUnderLock(ctx, trashId, info) {
+  const entryRoot = path.join(trashRoot(), trashId)
+  if (info && info.state === 'pending-move') {
+    throw new OpsError(
+      `trash entry is corrupt (${info.problem || 'unreadable manifest'}); this pending-move entry's session files were never moved into the trash, ` +
+        'so purge refuses to guess and left the entry and the session files in place — fix or remove the manifest, or delete the session from the host, then retry',
+      409,
+    )
+  }
+  const warnings = []
+  if (!isRealDirectory(path.join(entryRoot, 'data'))) {
+    const message =
+      'no session payload was stored inside this corrupt trash entry (it may be a pending-move entry); any session files under the sessions directory were left in place'
+    warnings.push(message)
+    console.warn('[message-ops] corrupt trash entry purged without a payload:', trashId, message)
+  }
+  try {
+    fs.rmSync(entryRoot, { recursive: true, force: true })
+  } catch (error) {
+    throw storageError('purge trash entry', 'the trash entry', error)
+  }
+  if (info && info.sessionId) {
+    try {
+      const metaWarnings = await purgeHostMetadata(ctx, {
+        sessionId: info.sessionId,
+        workspaceIds: Array.isArray(info.workspaceIds) ? info.workspaceIds : [],
+      })
+      if (Array.isArray(metaWarnings)) warnings.push(...sanitizePublicWarnings(metaWarnings, 'corrupt trash purge'))
+    } catch (error) {
+      warnings.push(publicWarningOf('host metadata', error, 'corrupt trash purge'))
+    }
+  } else {
+    warnings.push('sessionId could not be recovered from the corrupt trash entry; host metadata was left in place')
+  }
+  const publicWarnings = warnings.map(w => sanitizePublicWarning(w, 'corrupt trash purge'))
+  if (publicWarnings.length > 0) {
+    console.warn('[message-ops] corrupt trash entry purged with warnings:', trashId, publicWarnings.join('; '))
+  }
+  return { ok: true, trashId, corrupt: true, ...(publicWarnings.length > 0 ? { warnings: publicWarnings } : {}) }
+}
+
+/**
+ * 按 id 清理损坏条目：恢复出的合法 sessionId 用于串行锁 + 清宿主元数据；
+ * 恢复不出 sessionId 时不调用 `withSessionLock(undefined)`，直接按目录名清理。
+ * @param {object} ctx 插件上下文
+ * @param {string} trashId 回收站条目名
+ * @param {{signal?: AbortSignal, timeoutMs?: number, force?: boolean}} [opts] 会话锁选项
+ * @returns {Promise<object>} 清理结果
+ */
+async function purgeCorruptEntry(ctx, trashId, opts) {
+  const info = recoverCorruptEntryInfo(trashId)
+  if (!info.sessionId) return await purgeCorruptEntryUnderLock(ctx, trashId, info)
+  return await withSessionLock(
+    info.sessionId,
+    async () => {
+      let fresh
+      try {
+        fresh = readManifestEntry(trashId)
+      } catch (error) {
+        if (error instanceof OpsError && error.status === 404) throw error
+        fresh = { corrupt: true }
+      }
+      if (!fresh.corrupt) {
+        return await purgeTrashUnderLock(ctx, trashId, fresh.manifest, { force: Boolean(opts && opts.force === true) })
+      }
+      return await purgeCorruptEntryUnderLock(ctx, trashId, recoverCorruptEntryInfo(trashId))
+    },
+    opts,
+  )
+}
 
 /**
  * 载荷不可恢复时的统一错误（与清单损坏同族：409 + 出口「purge by id」）。
@@ -1353,13 +2476,13 @@ function assertRestorablePayload(source, sessionId) {
 export async function restoreTrash(ctx, trashId, opts) {
   const peek = readManifestEntry(trashId)
   // D10：清单损坏时恢复无从下手，但必须给明确出口（旧实现是 500「corrupt trash manifest」）。
-  if (peek.corrupt) throw new OpsError('trash entry is corrupt (unreadable manifest); purge it by id instead of restoring', 409)
+  if (peek.corrupt) throw corruptManifestError(peek.reason || 'unreadable manifest', 'restore')
   // 先读清单只为拿到 sessionId 参与会话锁；**真正执行的清单必须在锁内重读** ——
   // 0.52.1（disk-audit）：锁外快照可能落后（delete 正把 state=moving 推进到 trashed），
   // 用快照决策会在锁内动作时按旧状态做错事（实测：清单已变 moving 仍把目录搬回去）。
   return withSessionLock(peek.manifest.sessionId, () => {
     const fresh = readManifestEntry(trashId)
-    if (fresh.corrupt) throw new OpsError('trash entry is corrupt (unreadable manifest); purge it by id instead of restoring', 409)
+    if (fresh.corrupt) throw corruptManifestError(fresh.reason || 'unreadable manifest', 'restore')
     return restoreTrashUnderLock(ctx, trashId, fresh.manifest)
   }, opts)
 }
@@ -1390,18 +2513,18 @@ async function restoreTrashUnderLock(ctx, trashId, peek) {
     // 宿主在 archive 时把该会话的投影缓存行清掉了（标题就存在那一行），而
     // pending-move 分支原来只 unarchive、没把行放回来。清单里本来就存着
     // 删除时抓取的投影行，这里按同一份清单恢复（与非 live 的 archive 分支一致）。
+    // 0.80.2：先 unarchive 成功、再恢复投影 —— unarchive 失败（409）时不能
+    // 留下「投影行已回、会话仍归档」的幽灵状态。
     const warnings = []
-    await restoreProjection(ctx, manifest.sessionId, manifest, warnings)
-    if (registry) {
-      await unarchiveByVariant(registry, manifest.sessionId)
-      if (manifest.pinned) {
-        try {
-          await registry.pinSession(manifest.archivedVariant || manifest.sessionId)
-        } catch {
-          /* pin 恢复失败不影响取消归档 */
-        }
+    await unarchiveByVariant(registry, manifest.sessionId)
+    if (manifest.pinned) {
+      try {
+        await registry.pinSession(manifest.archivedVariant || manifest.sessionId)
+      } catch {
+        /* pin 恢复失败不影响取消归档 */
       }
     }
+    await restoreProjection(ctx, manifest.sessionId, manifest, warnings)
     try {
       fs.rmSync(root, { recursive: true, force: true })
     } catch {
@@ -1412,12 +2535,48 @@ async function restoreTrashUnderLock(ctx, trashId, peek) {
       trashId,
       sessionId: manifest.sessionId,
       title: manifest.title || null,
-      ...(warnings.length ? { warnings } : {}),
+      ...(warnings.length ? { warnings: sanitizePublicWarnings(warnings, 'session restore') } : {}),
     }
   }
 
   const { rel, target } = restoreTarget(manifest)
-  if (fs.existsSync(target)) {
+  const relParts = rel.split(/[\\/]+/)
+  const escapeProblem = sessionsPathEscapeProblem(target)
+  if (escapeProblem) {
+    throw new OpsError(
+      `restore refused: ${escapeProblem}; remove or rename the linked entry under the dsh data directory, then retry`,
+      409,
+    )
+  }
+  let payloadChain = path.join(root, 'data')
+  try {
+    const firstStat = fs.lstatSync(payloadChain)
+    if (!firstStat.isDirectory() || firstStat.isSymbolicLink()) {
+      throw corruptPayloadError('its payload path contains a symbolic link')
+    }
+  } catch (error) {
+    if (error instanceof OpsError) throw error
+    throw corruptPayloadError('its payload directory is missing')
+  }
+  for (const part of relParts.slice(0, -1)) {
+    payloadChain = path.join(payloadChain, part)
+    let st
+    try {
+      st = fs.lstatSync(payloadChain)
+    } catch {
+      throw corruptPayloadError('its payload directory is missing')
+    }
+    if (!st.isDirectory() || st.isSymbolicLink()) throw corruptPayloadError('its payload path contains a symbolic link')
+  }
+  let existingTarget
+  try {
+    existingTarget = fs.lstatSync(target)
+  } catch (error) {
+    if (!error || error.code !== 'ENOENT') {
+      throw error instanceof OpsError ? error : storageError('restore session from trash', 'the session directory', error, { logUnchanged: false })
+    }
+  }
+  if (existingTarget) {
     throw new OpsError(
       'session directory already exists; refusing to overwrite — move or rename the existing directory, then retry the restore',
       409,
@@ -1434,23 +2593,30 @@ async function restoreTrashUnderLock(ctx, trashId, peek) {
   if (!sourceStat.isDirectory()) throw corruptPayloadError('its payload is not a directory')
   assertRestorablePayload(source, manifest.sessionId)
 
+  // 0.80.2：archive 模式必须真正取消归档才算恢复成功。registry 缺失时像
+  // pending-move 一样 409 并保持文件/清单原样（旧实现在这里静默跳过 unarchive，
+  // 搬回文件、恢复投影、删掉清单并返回 200，会话仍隐藏在 archived 集合里）。
+  if (manifest.mode === 'archive' && !registry) {
+    throw new OpsError('cannot cancel the archive: workspace service is unavailable; retry after the host reloads', 409)
+  }
+
   const warnings = []
   try {
     moveDir(source, target)
     if (!fs.existsSync(target)) throw new OpsError('restore move failed', 500)
     if (manifest.mode === 'archive') {
       // archive 模式：membership 未被剥掉，只需恢复投影行 + 取消归档（+ pin）。
-      await restoreProjection(ctx, manifest.sessionId, manifest, warnings)
-      if (registry) {
-        await unarchiveByVariant(registry, manifest.sessionId)
-        if (manifest.pinned) {
-          try {
-            await registry.pinSession(manifest.archivedVariant || manifest.sessionId)
-          } catch {
-            /* pin 恢复失败不影响取消归档 */
-          }
+      // 0.80.2：unarchive 成功后才恢复投影行；unarchive 失败时 catch 回滚目录，
+      // 不能提前留下幽灵投影。
+      await unarchiveByVariant(registry, manifest.sessionId)
+      if (manifest.pinned) {
+        try {
+          await registry.pinSession(manifest.archivedVariant || manifest.sessionId)
+        } catch {
+          /* pin 恢复失败不影响取消归档 */
         }
       }
+      await restoreProjection(ctx, manifest.sessionId, manifest, warnings)
     } else {
       await restoreMetadata(ctx, manifest.sessionId, manifest, warnings)
     }
@@ -1475,7 +2641,7 @@ async function restoreTrashUnderLock(ctx, trashId, peek) {
     trashId,
     sessionId: manifest.sessionId,
     title: manifest.title || null,
-    ...(warnings.length ? { warnings } : {}),
+    ...(warnings.length ? { warnings: sanitizePublicWarnings(warnings, 'session restore') } : {}),
   }
 }
 
@@ -1494,23 +2660,13 @@ export async function purgeTrash(ctx, trashId, opts) {
   // D10：清单损坏时 sessionId 不可知（也就不可能再有会话锁）；按目录名删除是唯一能让
   // 损坏条目退出回收站的方式（旧实现读清单 500，条目永远清不掉）。
   if (peek.corrupt) {
-    try {
-      fs.rmSync(path.join(trashRoot(), trashId), { recursive: true, force: true })
-    } catch (error) {
-      throw storageError('purge trash entry', 'the trash entry', error)
-    }
-    return { ok: true, trashId, corrupt: true }
+    return await purgeCorruptEntry(ctx, trashId, opts)
   }
   // 同 restoreTrash：锁外快照只用于拿 sessionId，执行用锁内重读的清单。
   return withSessionLock(peek.manifest.sessionId, () => {
     const fresh = readManifestEntry(trashId)
     if (fresh.corrupt) {
-      try {
-        fs.rmSync(path.join(trashRoot(), trashId), { recursive: true, force: true })
-      } catch (error) {
-        throw storageError('purge trash entry', 'the trash entry', error)
-      }
-      return { ok: true, trashId, corrupt: true }
+      return purgeCorruptEntryUnderLock(ctx, trashId, recoverCorruptEntryInfo(trashId))
     }
     return purgeTrashUnderLock(ctx, trashId, fresh.manifest, {
       force: Boolean(opts && opts.force === true),
@@ -1549,9 +2705,15 @@ async function purgeTrashUnderLock(ctx, trashId, peek, opts = {}) {
       // 正在被我们删的目录。先停下来，再强制。
       throw new OpsError('session is running; stop it before forcing deletion', 409)
     }
-    const { target } = restoreTarget(manifest, 'purge')
+    let targets
     try {
-      fs.rmSync(target, { recursive: true, force: true })
+      targets = pendingMovePurgeTargets(manifest)
+    } catch (error) {
+      if (error instanceof OpsError) throw error
+      throw storageError('purge session files', 'the session files', error)
+    }
+    try {
+      for (const target of targets) fs.rmSync(target, { recursive: true, force: true })
     } catch (error) {
       throw storageError('purge session files', 'the session files', error)
     }
@@ -1564,7 +2726,8 @@ async function purgeTrashUnderLock(ctx, trashId, peek, opts = {}) {
   // 0.55.0：会话文件已永久删除，再清宿主自有元数据（投影行 / 工作区成员 /
   // archive·pin 集合）。best-effort：失败只回报 warnings，不阻断 purge
   // —— 文件是权威，元数据清不掉最多是宿主侧残留，UI 已不可见。
-  const warnings = await purgeHostMetadata(ctx, manifest)
+  const rawWarnings = await purgeHostMetadata(ctx, manifest)
+  const warnings = sanitizePublicWarnings(rawWarnings, 'trash purge')
   const forced = opts.force === true && manifest.state === 'pending-move'
   return { ok: true, trashId, ...(forced ? { forced: true } : {}), ...(warnings.length ? { warnings } : {}) }
 }
@@ -1605,10 +2768,12 @@ export async function purgeAllTrash(ctx, opts = {}) {
       else if (out.deferred === true) deferred.push(entry.trashId)
       else purged.push(entry.trashId)
     } catch (error) {
+      const status = errorStatusOf(error)
+      const pub = publicErrorOf(error, status, 'purge-all item')
       failed.push({
         trashId: entry.trashId,
-        status: error && Number.isSafeInteger(error.status) ? error.status : 500,
-        error: String((error && error.message) || error),
+        status,
+        error: pub.error,
       })
     }
   }
@@ -1659,10 +2824,12 @@ export async function restoreTrashBatch(ctx, body, opts = {}) {
       await restoreTrash(ctx, trashId, opts)
       restored.push(trashId)
     } catch (error) {
+      const status = errorStatusOf(error)
+      const pub = publicErrorOf(error, status, 'restore-batch item')
       failed.push({
         trashId,
-        status: error && Number.isSafeInteger(error.status) ? error.status : 500,
-        error: String((error && error.message) || error),
+        status,
+        error: pub.error,
       })
     }
   }
@@ -1755,6 +2922,8 @@ export async function purgeSessionDirect(ctx, sessionId, confirmTitle, opts) {
   if (!isSessionId(sessionId)) throw new OpsError('invalid sessionId', 400)
   // 0.78.0：永久删除与回收站删除同样默认级联子代理后代。子会话先删（深先），
   // 子会话无法摘除（宿主仍加载着它）时中止，避免留下孤儿。
+  // 0.80.2：删任何子代理前先预检根（live 摘除能力 / 目录可删 / 标题）与全部子代理，
+  // 根会降级或不可删时子代理零改动。
   const cascade = !(opts && opts.cascade === false) && !(opts && opts.cascadeOf)
   return withSessionLock(
     sessionId,
@@ -1769,32 +2938,82 @@ export async function purgeSessionDirect(ctx, sessionId, confirmTitle, opts) {
       if (rootRunning) throw new OpsError('session is running; stop it first', 409)
       const skipTitleCheck = !!(opts && opts.skipTitleCheck === true)
       if (!skipTitleCheck) {
-        const { confirmTitle: expected } = await resolveDeleteConfirmation(ctx, sessionId)
+        const { confirmTitle: expected } = await resolvePurgeConfirmation(ctx, sessionId, rootDirs)
         if (String(confirmTitle == null ? '' : confirmTitle).trim() !== expected) {
           throw new OpsError(`title mismatch: type "${expected}" to delete`, 400)
         }
       }
-      const descendants = cascade ? cascadeDescendantsOf(sessionId).descendants : []
+      const lineage = cascade ? cascadeDescendantsOf(sessionId) : null
+      if (lineage && lineage.truncated) {
+        throw new OpsError(
+          'session lineage scan was truncated (more than 5000 sessions or nesting deeper than 64); refusing to delete because hidden subagent sessions could be left orphaned — verify the session subtree is complete, then retry',
+          409,
+        )
+      }
+      const descendants = lineage ? lineage.descendants : []
       for (const childId of descendants) {
         if (agentRunning(ctx, childId)) {
           throw new OpsError(`subagent session ${childId} is running; stop it first`, 409)
         }
       }
+      if (descendants.length > 0) {
+        const preflight = await preflightCascadeRoot(ctx, sessionId, confirmTitle, { mode: 'purge', skipTitleCheck })
+        if (preflight.degraded) {
+          const out = await purgeSessionDirectUnderLock(ctx, sessionId, confirmTitle, opts)
+          if (out && out.degraded) {
+            const warnings = Array.isArray(out.warnings) ? out.warnings.slice() : []
+            warnings.push(
+              `subagent sessions were left untouched because the root session is loaded by the host and could not be detached: ${descendants.join(', ')}`,
+            )
+            return { ...out, warnings }
+          }
+          // 预检判定无法摘除、实际却完成了摘除（极窄竞态）：根已删，不能谎称级联成功。
+          return {
+            ...out,
+            warnings: [
+              ...(Array.isArray(out && out.warnings) ? out.warnings : []),
+              `subagent sessions were not processed because the root purge finished in an unexpected state: ${descendants.join(', ')}`,
+            ],
+          }
+        }
+        preflightCascadeChildren(ctx, descendants, { mode: 'purge' })
+      }
+      const purgedChildren = []
       for (const childId of descendants) {
-        const childOut = await purgeSessionDirect(ctx, childId, '', {
-          ...opts,
-          cascade: false,
-          cascadeOf: sessionId,
-          skipTitleCheck: true,
-        })
+        let childOut
+        try {
+          childOut = await purgeSessionDirect(ctx, childId, '', {
+            ...opts,
+            cascade: false,
+            cascadeOf: sessionId,
+            skipTitleCheck: true,
+          })
+        } catch (error) {
+          if (error && error.status === 404) continue
+          throw appendErrorNote(error, purgedChildrenNote(purgedChildren))
+        }
         if (childOut && childOut.degraded) {
+          const suffix = purgedChildren.length > 0
+            ? `previously purged subagent session(s) were permanently removed before the failure: ${purgedChildren.join(', ')}`
+            : 'nothing was purged for this session'
           throw new OpsError(
-            `subagent session ${childId} is still loaded by the host and could not be detached; nothing was purged for this session`,
+            `subagent session ${childId} is still loaded by the host and could not be detached; ${suffix}`,
             409,
           )
         }
+        purgedChildren.push(childId)
       }
-      const out = await purgeSessionDirectUnderLock(ctx, sessionId, confirmTitle, opts)
+      let out
+      try {
+        out = await purgeSessionDirectUnderLock(ctx, sessionId, confirmTitle, opts)
+      } catch (error) {
+        throw appendErrorNote(error, purgedChildrenNote(purgedChildren))
+      }
+      if (out && out.degraded && purgedChildren.length > 0) {
+        const warnings = Array.isArray(out.warnings) ? out.warnings.slice() : []
+        warnings.push(`subagent session(s) were permanently removed before the root purge degraded: ${purgedChildren.join(', ')}`)
+        return { ...out, warnings, ...(descendants.length > 0 ? { cascaded: descendants } : {}) }
+      }
       return descendants.length > 0 ? { ...out, cascaded: descendants } : out
     },
     opts,
@@ -1812,7 +3031,7 @@ async function purgeSessionDirectUnderLock(ctx, sessionId, confirmTitle, opts) {
   if (running) throw new OpsError('session is running; stop it first', 409)
 
   const skipTitleCheck = !!(opts && opts.skipTitleCheck === true)
-  const { meta, title, confirmTitle: expected } = await resolveDeleteConfirmation(ctx, sessionId)
+  const { meta, title, confirmTitle: expected } = await resolvePurgeConfirmation(ctx, sessionId, dirs)
   if (!skipTitleCheck && String(confirmTitle == null ? '' : confirmTitle).trim() !== expected) {
     throw new OpsError(`title mismatch: type "${expected}" to delete`, 400)
   }
@@ -1914,7 +3133,7 @@ async function purgeSessionDirectUnderLock(ctx, sessionId, confirmTitle, opts) {
     dirsRemoved,
     projRemoved,
     workspaceRemoved,
-    ...(warnings.length > 0 ? { warnings } : {}),
+    ...(warnings.length > 0 ? { warnings: sanitizePublicWarnings(warnings, 'session purge') } : {}),
   }
 }
 
@@ -1937,67 +3156,37 @@ async function stripProjectionOnly(ctx, sessionId, meta, warnings) {
   return removed
 }
 
-/** 只清工作区记账（永久删除的第 ⑩ 步）：成员关系 + 归档/置顶集合。 */
+/**
+ * 只清工作区记账（永久删除的第 ⑩ 步）：成员关系 + 归档/置顶集合。
+ *
+ * 0.80.2：优先走官方 registry API（`workspace.detachSession` /
+ * `unarchiveSession` / `unpinSession`）—— 直接写 workspace 域表/global 不会更新
+ * WorkspaceRegistry 的内存实体快照，`registry.list().sessionIds` 仍会列出已删
+ * 会话（幽灵侧栏），下一次宿主 mutation 还会把直接写覆盖回去。无 registry 或
+ * 实体缺 API 时才降级直写，并把降级原因写进 warnings。
+ */
 async function stripWorkspaceOnly(ctx, sessionId, meta, warnings) {
   const variants = sessionIdVariants(sessionId)
-  let removed = false
-  const ws = workspaceDomain(ctx)
-  if (ws && typeof ws.table === 'function') {
-    let workspaces = null
-    try {
-      workspaces = ws.table('workspaces')
-    } catch (error) {
-      noteMetaFailure(warnings, 'workspace membership', error)
-    }
-    if (workspaces && typeof workspaces.entries === 'function') {
-      for (const [wid, rec] of workspaces.entries()) {
-        if (!rec || !Array.isArray(rec.sessionIds)) continue
-        if (!rec.sessionIds.some(x => variants.includes(x))) continue
-        try {
-          await workspaces.put(wid, { ...rec, sessionIds: rec.sessionIds.filter(x => !variants.includes(x)) })
-          removed = true
-        } catch (error) {
-          noteMetaFailure(warnings, 'workspace membership', error)
-        }
-      }
-    }
-  }
-  // 归档 / 置顶集合走官方原语（逐条、内部串行），失败降级为整份 setState。
+  const workspaceIds = Array.isArray(meta.workspaceIds) ? meta.workspaceIds.filter(id => typeof id === 'string' && id) : []
   const registry = workspaceRegistryOf(ctx)
+  let removed = false
   if (registry) {
-    for (const [method, label] of [['unarchiveSession', 'workspace archive set'], ['unpinSession', 'workspace pin set']]) {
-      if (typeof registry[method] !== 'function') continue
-      for (const variant of variants) {
-        try {
-          await registry[method](variant)
-          removed = true
-        } catch {
-          /* 不在集合里就是幂等 no-op；其它错误留给下面的兜底 */
-        }
-      }
+    const via = await detachMembershipViaRegistry(registry, variants, workspaceIds, warnings)
+    removed = removed || via.removed
+    if (!via.handled) {
+      const direct = await detachMembershipDirect(
+        ctx, variants, workspaceIds, warnings,
+        'host workspaceRegistry does not expose a usable detachSession for every workspace',
+        via.fallback,
+      )
+      removed = removed || direct
     }
-    const stillListed = []
-    try {
-      const state = typeof registry.requireState === 'function' ? registry.requireState() : null
-      if (state) {
-        for (const key of ['archivedSessionIds', 'pinnedSessionIds']) {
-          if (Array.isArray(state[key]) && state[key].some(x => variants.includes(x))) stillListed.push(key)
-        }
-      }
-    } catch {
-      /* registry 未启动 */
-    }
-    if (stillListed.length > 0 && typeof registry.setState === 'function') {
-      try {
-        const state = registry.requireState()
-        const next = { ...state }
-        for (const key of stillListed) next[key] = state[key].filter(x => !variants.includes(x))
-        await registry.setState(next)
-        removed = true
-      } catch (error) {
-        noteMetaFailure(warnings, `${stillListed.join('/')} set`, error)
-      }
-    }
+    removed = (await stripWorkspaceSetsViaRegistry(registry, variants, warnings)) || removed
+    return removed
   }
+  // 无 registry 的 legacy 宿主：直接写域表/global 是唯一可用路径（显式告警）。
+  const direct = await detachMembershipDirect(ctx, variants, workspaceIds, warnings, 'host workspaceRegistry service is unavailable')
+  removed = removed || direct
+  removed = (await stripWorkspaceSetsDirect(ctx, variants, warnings, 'host workspaceRegistry service is unavailable')) || removed
   return removed
 }

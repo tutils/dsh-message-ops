@@ -21,7 +21,21 @@ import { OpsError } from './session-file.js'
  * @module dsh-message-ops/ops-core
  */
 
-import { readReplaceOp, messageText, messageTextFull, computeShadowed, looksLikeOwnMarker, MARKER_TEXT_PREFIXES } from './session-file.js'
+import {
+  readReplaceOp,
+  messageText,
+  messageTextFull,
+  computeShadowed,
+  looksLikeOwnMarker,
+  looksLikeEditMarker,
+  MAX_EVENT_SOURCE_EXPANSION,
+  expandEditSourceSeqs,
+  createExpansionBudget,
+  chargeForwardShadowRange,
+  MARKER_TEXT_PREFIXES,
+  EDIT_MARKER_PREFIX,
+  EDIT_OPS_MARKER,
+} from './session-file.js'
 // 0.57.0（error-surface）：损坏 marker 区间的错误构造与文案单点在 errors.js。
 import { corruptReplaceSpanError } from './errors.js'
 
@@ -40,7 +54,7 @@ export { messageText }
  * 界面上表现为「恢复之后又多出一条『回滚后的节点』」。实测语料里已经出现过
  * 5 次（seq 3424/3658/3689/3721/3746），全部由 dock 用 `mk.seq` 当目标造成。
  */
-export { MARKER_TEXT_PREFIXES }
+export { MARKER_TEXT_PREFIXES, EDIT_MARKER_PREFIX, EDIT_OPS_MARKER }
 
 /** 任何带 well-formed replace surfaceOp 的 system/message（含宿主的系统提示改写）。 */
 export function isMarkerEvent(e) {
@@ -66,6 +80,28 @@ export function isOwnMarkerEvent(e) {
   return looksLikeOwnMarker(e)
 }
 
+/**
+ * 「marker 不能作为写目标」的统一 409 文案（0.80.2，P2-9）。
+ *
+ * edit marker 不可恢复（/restore 拒绝它），因此旧文案「restore it instead」对 edit
+ * marker 是误导；按 edit 身份明确说明不可恢复，并说明它也不能作为目标。回撤/删除
+ * marker 仍保留原有「restore it instead」指引。
+ * @param {number} seq 目标 seq
+ * @param {object} event 目标事件
+ * @param {'revert'|'delete'|'edit'} action 正在执行的动作
+ * @returns {string} 409 文案
+ */
+export function markerTargetRejection(seq, event, action = 'revert') {
+  if (looksLikeEditMarker(event)) {
+    return (
+      `seq ${seq} is an edit marker, not a message — edit markers cannot be restored (they are not revert markers) ` +
+      'and cannot be a revert/delete/edit target'
+    )
+  }
+  const verb = action === 'delete' ? 'deleting' : action === 'edit' ? 'editing' : 'reverting'
+  return `seq ${seq} is a revert/delete marker, not a message — restore it instead of ${verb} it`
+}
+
 export function planRevert(surface, targetSeq) {
   const nodes = surface && Array.isArray(surface.nodes) ? surface.nodes : []
   const startIdx = nodes.indexOf(targetSeq)
@@ -73,16 +109,23 @@ export function planRevert(surface, targetSeq) {
   const shadowedSeqs = nodes.slice(startIdx)
   if (shadowedSeqs.length === 0) throw new OpsError('nothing to revert', 409)
   // 0.26.0：节点 0 保护面（宿主 assertSystemHeadRewrite，见 systemHeadRejection 的
-  // 长注释）。live 路径拿到的是宿主**真实** surface，头节点即 system prompt，
-  // 多节点回滚它会被宿主拒绝整份日志 —— 规划层必须同判（磁盘路径已同判）。
-  const head = nodes[0]
-  const headEvent = head === targetSeq ? surfaceHeadEventOf(surface) : null
-  if (startIdx === 0 && headEvent && headEvent.type === 'system/message' && shadowedSeqs.length !== 1) {
-    throw new OpsError(
-      'surface replace: node 0 holds the system prompt and may be rewritten only by a system/message over exactly that node' +
-        `（目标 seq ${targetSeq} 是 surface 头节点，回滚它会把系统提示连同后面 ${shadowedSeqs.length - 1} 个节点一起遮蔽 —— 宿主会整份拒绝该日志）`,
-      409,
-    )
+  // 长注释）。0.80.2（P1-3）：与磁盘 systemHeadRejection 同判 —— 单节点遮蔽
+  // system prompt 同样不可逆（restore 只能重放消息，无法把系统提示放回 surface），
+  // 旧实现只拦多节点（`shadowedSeqs.length !== 1`），live `/revert`、`/edit` 会
+  // 在单头节点上放行并真的写事件。单/多节点一律 409。
+  if (startIdx === 0) {
+    const headEvent = surfaceHeadEventOf(surface)
+    if (headEvent && headEvent.type === 'system/message') {
+      const tail =
+        shadowedSeqs.length > 1
+          ? `回滚它会把系统提示连同后面 ${shadowedSeqs.length - 1} 个节点一起遮蔽 —— 宿主会整份拒绝该日志`
+          : `遮蔽它之后系统提示不在 surface 上，恢复（重放）无法把它放回来 —— 这是不可逆的`
+      throw new OpsError(
+        'surface replace: node 0 holds the system prompt and may be rewritten only by a system/message over exactly that node' +
+          `（目标 seq ${targetSeq} 是 surface 头节点；${tail}）`,
+        409,
+      )
+    }
   }
   return {
     startSeq: targetSeq,
@@ -542,6 +585,10 @@ export function noticeWindowPostamble(win) {
  * 早期版本用 `flat(Infinity)` 处理 —— 会把 `[3, 6]` 变成 `3, 6`，
  * 丢掉区间内的 4、5，写出的 marker 被引擎判 `sourceEventSeqs must include
  * every shadowed surface node; missing 4, 5` 而 500/409。
+ * P2-2（0.80.2）：重复的 pair / 整数只展开一次；单次调用展开量受
+ * `MAX_EVENT_SOURCE_EXPANSION` 限制（超出抛 OpsError(409)），防止畸形反向
+ * marker 用重复 pair 把展开循环放大成 CPU/内存 DoS。与 session-file 的
+ * `expandEditSourceSeqs` 同口径，恢复候选与隐藏集因此保持一致（P2-4）。
  *
  * @param {unknown} value 存储形态（整数与/或 `[start, end]` 闭区间）
  * @returns {number[]} 去重后保持首次出现顺序的整数序列
@@ -549,9 +596,25 @@ export function noticeWindowPostamble(win) {
 /** 与 session-file.computeShadowed 同值的区间上限（单条 marker 最多展开多少 seq）。 */
 export const MAX_SPAN = 1_000_000
 
+/** 展开预算超限（与 session-file.sourceExpansionBudgetError 同款文案/状态码）。 */
+function sourceExpansionBudgetError(detail) {
+  return new OpsError(
+    `surface replace source expansion budget exceeded (${detail}): refusing to materialize (corrupt or hostile replace marker?)`,
+    409,
+  )
+}
+
 export function expandSourceSeqs(value) {
   const out = []
   const seen = new Set()
+  const seenRanges = new Set()
+  let used = 0
+  const charge = (count, detail) => {
+    if (used + count > MAX_EVENT_SOURCE_EXPANSION) {
+      throw sourceExpansionBudgetError(`${detail} ${used + count} > ${MAX_EVENT_SOURCE_EXPANSION}`)
+    }
+    used += count
+  }
   const push = seq => {
     if (!Number.isSafeInteger(seq)) throw new OpsError('surface replace sources must be integer seqs', 500)
     if (seen.has(seq)) return
@@ -568,15 +631,22 @@ export function expandSourceSeqs(value) {
       if (end - start > MAX_SPAN) {
         throw corruptReplaceSpanError(`[${start}..${end}]`)
       }
+      const key = start + ':' + end
+      if (seenRanges.has(key)) continue
+      seenRanges.add(key)
+      charge(end - start + 1, `range [${start}..${end}]`)
       for (let seq = start; seq <= end; seq += 1) push(seq)
     } else {
+      if (!Number.isSafeInteger(entry)) throw new OpsError('surface replace sources must be integer seqs', 500)
+      if (seen.has(entry)) continue
+      charge(1, `seq ${entry}`)
       push(entry)
     }
   }
   return out
 }
 
-export function applySurfaceReplace(session, startSeq, endSeq, sourceEventSeqs, noticeText, turnStep) {
+export function applySurfaceReplace(session, startSeq, endSeq, sourceEventSeqs, noticeText, turnStep, opsMarker = 'message-ops/v1') {
   const ts = turnStep && Number.isSafeInteger(turnStep.turn) && turnStep.turn > 0 ? turnStep : { turn: 1, step: 1 }
   const sources = expandSourceSeqs(sourceEventSeqs)
   const data = {
@@ -588,7 +658,7 @@ export function applySurfaceReplace(session, startSeq, endSeq, sourceEventSeqs, 
     // 宿主格式闸与运行时闸均 PASS（实测），模型不再可见。
     message: { id: randomUUID(), role: 'system', source: messageSource('system', 4), content: [] },
     text: noticeText,
-    opsMarker: 'message-ops/v1',
+    opsMarker,
   }
   if (replaceShape) {
     return session.append('system/message', data, { surfaceOp: replaceOpFor(replaceShape, startSeq, endSeq), sourceEventSeqs: sources })
@@ -623,17 +693,41 @@ export function planRestore(events, restoreSeq, upToSeq, excludeSeqs) {
   if (!Number.isSafeInteger(restoreSeq) || restoreSeq < 0) throw new OpsError('invalid seq', 400)
   const ev = events.find(e => e && e.seq === restoreSeq)
   if (!ev) throw new OpsError(`restore: event seq ${restoreSeq} not found in log`, 404)
+  if (looksLikeEditMarker(ev)) {
+    throw new OpsError(
+      `restore: seq ${restoreSeq} is not a message-ops revert marker (it is an edit marker) — edit markers cannot be restored`,
+      409,
+    )
+  }
+  // 0.80.5：fold 现在对正向超 span marker 抛 OpsError(404)（与 computeShadowed
+  // 同判）；read/restore 直接调用沿用历史 409 + 可操作文案，先于 fold 收敛。
+  {
+    const earlyRange = readReplaceOp(ev)
+    if (earlyRange && earlyRange.startSeq <= earlyRange.endSeq && earlyRange.endSeq - earlyRange.startSeq > MAX_SPAN) {
+      throw corruptReplaceSpanError(`[${earlyRange.startSeq}..${earlyRange.endSeq}]`)
+    }
+  }
   // 0.27.0：已被后续回撤取代的 marker **不再是可恢复对象**。
   //
   // 真机复现：回撤到第二条（M1）→ 再回撤到第一条（M2，区间覆盖 M1）→ dock 里
   // M1 仍在待恢复列表；点恢复把「第二条/第三条」重放回末尾，而这三条正是用户
   // 刚刚回撤掉的。语义上 M1 已被 M2 取代，恢复它等于绕过 M2。
   // 判据见 supersededByMarker（排除了只覆盖 marker 自己的「自噬」记录）。
-  const fold = foldSurfaceNodes(events)
+  let fold
+  try {
+    fold = foldSurfaceNodes(events)
+  } catch (error) {
+    if (error instanceof OpsError && error.status === 404 && /exceeds MAX_SPAN/.test(String(error.message))) {
+      throw corruptReplaceSpanError(error.message)
+    }
+    throw error
+  }
   const superseder = supersededByMarker(fold, restoreSeq)
   if (superseder !== null) {
+    const supersederEvent = events.find(e => e && e.seq === superseder)
+    const laterKind = supersederEvent && looksLikeEditMarker(supersederEvent) ? 'edit' : 'revert'
     throw new OpsError(
-      `restore: marker seq ${restoreSeq} is shadowed by a later revert (seq ${superseder}) — restore that later marker first` +
+      `restore: marker seq ${restoreSeq} is shadowed by a later ${laterKind} (seq ${superseder}) — restore that later marker first` +
         `（该回撤标记已被后续回撤遮蔽；先恢复后一次回撤，否则会把已经回撤掉的内容重新放出来）`,
       409,
     )
@@ -921,7 +1015,18 @@ export function restoreProgress(events, markerSeq) {
   // 不产生「待恢复轮」，否则 dock 会列出压缩前的整段历史并可点恢复。
   if (!isOwnMarkerEvent(marker)) return null
   const { startSeq, endSeq } = range
-  const candidates = restoreCandidates(list, marker, range)
+  if (startSeq <= endSeq && endSeq - startSeq > MAX_SPAN) {
+    throw corruptReplaceSpanError(`[${startSeq}..${endSeq}]`)
+  }
+  let candidates
+  try {
+    candidates = restoreCandidates(list, marker, range)
+  } catch (error) {
+    if (error instanceof OpsError && error.status === 404 && /exceeds MAX_SPAN/.test(String(error.message))) {
+      throw corruptReplaceSpanError(error.message)
+    }
+    throw error
+  }
   const notices = list.filter(e => e && e.data && e.data.restoresSeq === markerSeq)
   const restored = new Set()
   let legacy = false
@@ -1008,11 +1113,14 @@ export function restoreProgressFromIndex(index, markerSeq) {
   if (shadowed) {
     const set = new Set(shadowed.filter(q => Number.isSafeInteger(q)))
     for (const q of index.candidates) if (set.has(q)) candidates.push(q)
-  } else {
+  } else if (startSeq <= endSeq) {
     const lo = Math.min(startSeq, endSeq)
     const hi = Math.max(startSeq, endSeq)
     for (const q of index.candidates) if (q >= lo && q <= hi) candidates.push(q)
   }
+  // 反向区间且遮蔽集无法判定（无凭据）→ 与直算版 restoreCandidates 同口径：视为
+  // 未遮蔽任何东西（不拿 min..max 瞎猜）。旧索引版会在这里退回数值区间，导致
+  // /messages 的 marker 行显示「仍有 4 条待恢复」，而 restore 直算认为已完成。
   const notices = index.noticesByMarker.get(markerSeq) || []
   const restored = new Set()
   let legacy = false
@@ -1166,19 +1274,33 @@ export function isSurfaceMessageType(type) {
  * 到旧数值口径（损坏/伪造日志不因此炸掉整份读取）。
  *
  * @param {Array} events 全量事件
- * @returns {{ nodes:number[], shadowedByMarker:Map<number,number[]>, bySeq:Map<number,object>, fallbacks:number }}
+ * @returns {{ nodes:number[], shadowedByMarker:Map<number,number[]>, bySeq:Map<number,object>, fallbacks:number, expansionUsed:number }}
  */
-function foldSurfaceNodes(events) {
+export function foldSurfaceNodes(events) {
   const nodes = []
   const shadowedByMarker = new Map()
   const bySeq = new Map()
   let fallbacks = 0
+  // 0.80.5：与 computeShadowed / computeShadowAttribution 同一全事件预算，正向区间
+  // 宽度与反向凭据展开量都计入（按事件顺序、每事件去重规则同 expandEditSourceSeqs）；
+  // 正向超 span 同样抛 404（与 hidden 同判、HTTP 409）。
+  const expansionBudget = createExpansionBudget()
   const list = Array.isArray(events) ? events : []
   for (const e of list) if (e && Number.isSafeInteger(e.seq)) bySeq.set(e.seq, e)
   for (const e of list) {
     if (!e || !Number.isSafeInteger(e.seq)) continue
-    if (!isSurfaceType(e.type)) continue
     const range = readReplaceOp(e)
+    let credential = null
+    if (range) {
+      if (range.startSeq <= range.endSeq) {
+        chargeForwardShadowRange(range.startSeq, range.endSeq, expansionBudget)
+      } else {
+        // 反向区间在节点序实现下恒走凭据回退；先按读侧统一口径展开（pair/去重/单事件与
+        // 全事件预算），使预算错误与 hidden 集（computeShadowAttribution）同判同码。
+        credential = expandEditSourceSeqs(e.sourceEventSeqs, expansionBudget)
+      }
+    }
+    if (!isSurfaceType(e.type)) continue
     if (!range) {
       nodes.push(e.seq)
       continue
@@ -1198,15 +1320,17 @@ function foldSurfaceNodes(events) {
     if (range.startSeq <= range.endSeq) {
       kept = nodes.filter(q => q < range.startSeq || q > range.endSeq)
     } else {
-      const src = Array.isArray(e.sourceEventSeqs) ? e.sourceEventSeqs : []
-      const removed = new Set(src.filter(q => Number.isSafeInteger(q)))
+      // 与 computeShadowAttribution / markerShadowedSeqs 同口径：展开 pair、去重、
+      // 只消费 < marker.seq 的凭据（hidden 只把更早的节点算作被遮蔽）。
+      const removed = new Set()
+      for (const s of credential || []) if (s < e.seq) removed.add(s)
       kept = nodes.filter(q => !removed.has(q))
     }
     kept.push(e.seq)
     nodes.length = 0
     nodes.push(...kept)
   }
-  return { nodes, shadowedByMarker, bySeq, fallbacks }
+  return { nodes, shadowedByMarker, bySeq, fallbacks, expansionUsed: expansionBudget.used }
 }
 
 /**
@@ -1224,18 +1348,25 @@ function markerShadowedSeqs(events, marker, fold = null) {
   const state = fold || foldSurfaceNodes(events)
   const known = state.shadowedByMarker.get(marker.seq)
   if (known) return known
-  const src = Array.isArray(marker.sourceEventSeqs) ? expandSourceSeqs(marker.sourceEventSeqs) : null
-  if (src && src.length > 0) return src.filter(q => q < marker.seq)
   const range = readReplaceOp(marker)
-  if (!range || range.startSeq > range.endSeq) return null
-  // 0.33.2：数值回退必须与 computeShadowed 同一上限，否则一条损坏/伪造 marker
-  // （end-start 可达 1e9）就能把 /messages 的事件循环卡死（实测 8s 超时）。
-  if (range.endSeq - range.startSeq > MAX_SPAN) {
-    throw corruptReplaceSpanError(`[${range.startSeq}..${range.endSeq}]`)
+  if (!range) return null
+  // 正向区间：与 computeShadowed / computeShadowAttribution 同口径按数值区间展开
+  // （凭据只描述宿主节点序消费的节点，不能缩小/扩大正向数值遮蔽集）。
+  if (range.startSeq <= range.endSeq) {
+    // 0.33.2：数值回退必须与 computeShadowed 同一上限，否则一条损坏/伪造 marker
+    // （end-start 可达 1e9）就能把 /messages 的事件循环卡死（实测 8s 超时）。
+    if (range.endSeq - range.startSeq > MAX_SPAN) {
+      throw corruptReplaceSpanError(`[${range.startSeq}..${range.endSeq}]`)
+    }
+    const out = []
+    for (let q = range.startSeq; q <= range.endSeq; q += 1) out.push(q)
+    return out
   }
-  const out = []
-  for (let q = range.startSeq; q <= range.endSeq; q += 1) out.push(q)
-  return out
+  // 反向区间：数值方向无意义，唯一等价推导源是 sourceEventSeqs；读侧与 hidden 同用
+  // 宽松展开（忽略畸形条目、pair 展开、去重、单事件预算；span 超限 404）。
+  const src = Array.isArray(marker.sourceEventSeqs) ? expandEditSourceSeqs(marker.sourceEventSeqs) : null
+  if (src && src.length > 0) return src.filter(q => q < marker.seq)
+  return null
 }
 
 export function diskSurfaceNodes(events) {
@@ -1362,7 +1493,7 @@ export function planRevertFromEvents(events, targetSeq) {
   // 0.14.0 护栏：marker 不是对话，不能被回滚（否则产生自噬的空 replace 记录）。
   const targetEvent = (events ?? []).find(e => e && e.seq === targetSeq)
   if (isMarkerEvent(targetEvent)) {
-    throw new OpsError(`seq ${targetSeq} is a revert/delete marker, not a message — restore it instead of reverting it`, 409)
+    throw new OpsError(markerTargetRejection(targetSeq, targetEvent, 'revert'), 409)
   }
   if (readReplaceOp(targetEvent) !== null) {
     // 宿主自己的 replace 事件（compaction checkpoint / 系统提示改写 / tool 改写）
@@ -1407,7 +1538,7 @@ export function planDeleteFromEvents(events, seq) {
   // 存在但被遮蔽/非消息 → 409。旧实现两者都报 409「not visible」。
   if (!targetEvent) throw new OpsError(`seq ${seq} not found in this session log`, 404)
   if (isMarkerEvent(targetEvent)) {
-    throw new OpsError(`seq ${seq} is a revert/delete marker, not a message — restore it instead of deleting it`, 409)
+    throw new OpsError(markerTargetRejection(seq, targetEvent, 'delete'), 409)
   }
   if (readReplaceOp(targetEvent) !== null) {
     throw new OpsError(`seq ${seq} is a host surface rewrite, not a message — refusing to delete it`, 409)
@@ -1436,7 +1567,7 @@ export function nextSeqFrom(events) {
 }
 
 /** 磁盘回撤/删除标记事件（字段镜像引擎金标准：type/seq/time/data/sourceEventSeqs/surfaceOp）。 */
-export function buildMarkerEvent({ seq, time, turnStep, text, startSeq, endSeq, shadowedSeqs, version = 4 }) {
+export function buildMarkerEvent({ seq, time, turnStep, text, startSeq, endSeq, shadowedSeqs, version = 4, opsMarker = 'message-ops/v1' }) {
   const sources = expandSourceSeqs(shadowedSeqs)
   return {
     type: 'system/message',
@@ -1451,7 +1582,7 @@ export function buildMarkerEvent({ seq, time, turnStep, text, startSeq, endSeq, 
           : { id: randomUUID(), role: 'system', source: messageSource('system', version), content: [{ type: 'text', text }] },
       // v4：正文放 data（宿主透传额外字段），模型不可见；v3 的精确键校验会拒绝额外
       // 字段，而 v3 写入已由磁盘路径整体拒绝（见 index.js），这里只为历史夹具保留。
-      ...(version === 4 ? { text, opsMarker: 'message-ops/v1' } : {}),
+      ...(version === 4 ? { text, opsMarker } : {}),
     },
     sourceEventSeqs: sources,
     surfaceOp: { op: 'replace', startSeq, endSeq },

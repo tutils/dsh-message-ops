@@ -122,18 +122,30 @@
      * 原先只有 `/undo` 路径（`runUndo`）做了这件事，按钮路径漏了 ——
      * 同一语义两套实现、其中一套少了护栏。这里抽成共享函数，两条路径都调。
      *
-     * @param boundarySeq - 本次回滚的目标 seq；>= 它的都已不可再回滚
+     * @param boundarySeq - 本次回滚/编辑的目标 seq；>= 它的都已不可再回滚
      * @param exactSeqs - 服务端回传的**精确**遮蔽集（0.65.0）。给了就只标这些行：
      *   `>= boundary` 只是客户端猜测，服务端规划会跳过 marker / 非 surface 节点，
      *   猜测集与真实集不一致时会把没被回滚的行也显示成「已回滚」。
+     * @param kind - 遮蔽归属：`'edit'` = 本插件编辑替换；缺省/`'revert'`/未知值
+     *   一律回退为回滚/删除语义（旧调用兼容）。命中行同步写入
+     *   `editShadowed` / `ownShadowed`，面板的 `shadowKindOf` 才能与权威 payload 一致。
      */
-    var markRowsShadowedFrom = (boundarySeq, exactSeqs) => {
+    var markRowsShadowedFrom = (boundarySeq, exactSeqs, kind) => {
       const cache = __peekRowsCache ? __peekRowsCache() : null
       if (!cache || !Array.isArray(cache.rows)) return
       const exact = Array.isArray(exactSeqs) ? new Set(exactSeqs) : null
+      const isEdit = kind === 'edit'
       for (const r of cache.rows) {
         if (!r || typeof r.seq !== 'number') continue
-        if (exact ? exact.has(r.seq) : r.seq >= boundarySeq) r.shadowed = true
+        if (!(exact ? exact.has(r.seq) : r.seq >= boundarySeq)) continue
+        r.shadowed = true
+        if (isEdit) {
+          r.editShadowed = true
+          r.ownShadowed = false
+        } else {
+          r.ownShadowed = true
+          r.editShadowed = false
+        }
       }
       cache.at = 0
     }
@@ -208,7 +220,7 @@
           if (!r.ok) throw opsError(r.status, r.data)
           // 0.11.3：立刻把本行标成已遮蔽，否则 afterWrite 的异步刷新窗里
           // 再点一次 /undo 仍会选中同一个 seq → 409。
-          markRowsShadowedFrom(target.seq, r.data && r.data.shadowedSeqs)
+          markRowsShadowedFrom(target.seq, r.data && r.data.shadowedSeqs, 'revert')
           // 与 opencode 的 `/undo` 一致：回滚那一刻就把原文放回输入框（而不是等提交）。
           // 撤销（stage/cancel）后文本留在编辑器里 —— opencode 的 `/redo` 同样不清空。
           const filled = refillComposer(rawSid, target.seq)
@@ -258,12 +270,11 @@
             return null
           }
           const mk = markers[markers.length - 1] // 最新一条未恢复标记
-          return fetchWithTimeout('/api/message-ops/restore', {
-            method: 'POST',
-            headers: { 'content-type': 'application/json' },
-            body: JSON.stringify({ sessionId: sid, seq: mk.seq }),
-          }).then(async res => {
-            const r = await readOpsJson(res)
+          return postWithLockRetry(
+            '/api/message-ops/restore',
+            { sessionId: sid, seq: mk.seq },
+            { opId: newOpId() },
+          ).then(r => {
             if (!r.ok) throw opsError(r.status, r.data)
             // afterWrite 契约：rawSid 必须带 session- 前缀（传裸 uuid 会抛
             // `sessions.retain: unknown session` 并被外层 catch 静默吞掉）
@@ -280,13 +291,17 @@
     var runUndoRedo = kind => (kind === 'redo' ? runRedo() : runUndo())
 
     /** 注册 /undo /redo 到官方斜杠管线。服务缺失时安静 no-op。 */
-    var __undoRegistered = false
+    // 0.80.21：斜杠源注册状态按「服务实例 + active apply 计数」管理（与注入器的
+    // 模块实例判重 / 0.80.5 共享资源计数同模式）。旧实现是模块级一次性布尔：
+    // 纯卸载只释放了 source，布尔却永久为 true → 同模块重新启用后 /undo /redo
+    // 再也不注册；双 ctx 共享时第一个卸载也会把第二个仍在用的 source 摘掉。
+    var __undoReg = null
     var doRegisterUndoSlash = (ctx, it) => {
-      if (__undoRegistered || !it || typeof it.registerSource !== 'function') return
-      __undoRegistered = true
-      try {
-        ctx.effect(() =>
-          it.registerSource({
+      if (!it || typeof it.registerSource !== 'function') return
+      let reg = __undoReg
+      if (!reg || reg.service !== it) {
+        try {
+          const source = {
             trigger: '/',
             name: __undoSourceName,
             order: 20,
@@ -324,12 +339,45 @@
               runUndoRedo(t === '/redo' ? 'redo' : 'undo')
               return 'handled'
             },
-          }),
-        )
-      } catch (e) {
-        __undoRegistered = false
-        if (window.__MOPS_DEBUG) console.warn('[message-ops] /undo 注册失败:', e)
+          }
+          const dispose = it.registerSource(source)
+          reg = {
+            service: it,
+            dispose: typeof dispose === 'function' ? dispose : null,
+            owners: 0,
+          }
+          __undoReg = reg
+        } catch (e) {
+          if (window.__MOPS_DEBUG) console.warn('[message-ops] /undo 注册失败:', e)
+          return
+        }
       }
+      reg.owners += 1
+      let released = false
+      const release = () => {
+        if (released) return
+        released = true
+        reg.owners -= 1
+        if (reg.owners > 0) return
+        if (__undoReg === reg) __undoReg = null
+        if (reg.dispose) {
+          try {
+            reg.dispose()
+          } catch (e) {
+            if (window.__MOPS_DEBUG) console.warn('[message-ops] /undo 注销失败:', e)
+          }
+        }
+      }
+      try {
+        if (ctx && typeof ctx.effect === 'function') {
+          ctx.effect(() => release)
+          return
+        }
+      } catch (e) {
+        if (window.__MOPS_DEBUG) console.warn('[message-ops] /undo 生命周期挂接失败:', e)
+      }
+      // 极简宿主没有 effect：保留旧行为（不自动清理，避免注册了却立刻作废）
+      reg.owners = Math.max(reg.owners, 1)
     }
 
     var registerUndoSlash = ctx => {

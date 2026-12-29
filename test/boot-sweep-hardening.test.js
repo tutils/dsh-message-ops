@@ -8,12 +8,13 @@
  * 以及：启动诊断日志不该无条件刷屏；宿主若重放 apply，清扫不得跟着重跑。
  */
 import test from 'node:test'
+import { makeTempDir } from './_tmp.js'
 import assert from 'node:assert/strict'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 
-const HOME = fs.mkdtempSync(path.join(os.tmpdir(), 'mops-boot-sweep-'))
+const HOME = makeTempDir('mops-boot-sweep-')
 process.env.DSH_HOME = HOME
 
 const { encodeSessionFile, checkEventSeqDensity, readSessionFile } = await import('../src/session-file.js')
@@ -101,7 +102,7 @@ test('D3 端到端：回填后的 stage 在启动清扫时按 commitAt 真的提
   resetStageWarningsForTests()
   fs.rmSync(STAGE_DIR, { recursive: true, force: true })
   const { file } = seedSession()
-  stageFile(SID.replace('session-', '') + '.json', {
+  const stagePath = stageFile(SID.replace('session-', '') + '.json', {
     v: 1,
     kind: 'revert',
     seq: 3,
@@ -113,14 +114,21 @@ test('D3 端到端：回填后的 stage 在启动清扫时按 commitAt 真的提
   _internals.setStageCommitDelayMsForTests(10000)
   try {
     _internals.sweepStagesOnStartForTests()
-    // sweepStagesOnStart 按 commitAt 预约提交（定时器 unref 过，测试里要自己等）
-    await new Promise(r => setTimeout(r, 400))
+    // sweepStagesOnStart 按 commitAt 预约提交（定时器 unref 过，测试里要自己等）：
+    // 等 marker 落盘且 stage 被清掉；固定 sleep 在 CPU 饥饿时会误报 0 条。
+    const deadline = Date.now() + 8000
+    while (Date.now() < deadline) {
+      const written = readSessionFile(file).events.some(e => e.data && e.data.opsMarker)
+      if (written && !fs.existsSync(stagePath)) break
+      await new Promise(r => setTimeout(r, 25))
+    }
   } finally {
     _internals.setStageCommitDelayMsForTests(null)
   }
-  const markers = readSessionFile(file).events.filter(e => e.data && e.data.opsMarker)
+  const events = readSessionFile(file).events
+  const markers = events.filter(e => e.data && e.data.opsMarker)
   assert.equal(markers.length, 1, '回填后的 stage 必须真的写出一条 marker')
-  assert.equal(checkEventSeqDensity(readSessionFile(file).events).ok, true)
+  assert.equal(checkEventSeqDensity(events).ok, true)
 })
 
 test('D6：全新 home 的启动日志不再打印内部诊断（除非 DSH_MESSAGE_OPS_DEBUG）', async () => {
@@ -227,10 +235,28 @@ test('D3 变体：不可能成功的 stage 在 3 次自动提交失败后被清�
     for (let round = 1; round <= 3; round++) {
       _internals.resetBootSweepLatchForTests()
       _internals.sweepStagesOnStartForTests()
-      await new Promise(r => setTimeout(r, 350))
-      const still = fs.existsSync(path.join(STAGE_DIR, bareFile))
-      if (round < 3) assert.equal(still, true, '第 ' + round + ' 次失败后仍应保留（可能是暂时性 409）')
-      else assert.equal(still, false, '第 3 次失败后必须清掉（该目标永远不可能成功）')
+      const stagePath = path.join(STAGE_DIR, bareFile)
+      const deadline = Date.now() + 8000
+      if (round < 3) {
+        // 等这一轮自动提交失败真正落盘（autoAttempts 递增）；固定 sleep 在高负载下会假红。
+        let attempts = 0
+        while (Date.now() < deadline) {
+          try {
+            attempts = JSON.parse(fs.readFileSync(stagePath, 'utf8')).autoAttempts || 0
+          } catch {
+            attempts = 0
+          }
+          if (attempts >= round) break
+          await new Promise(r => setTimeout(r, 25))
+        }
+        assert.equal(attempts, round, '第 ' + round + ' 次失败后应记录 autoAttempts=' + round)
+        assert.equal(fs.existsSync(stagePath), true, '第 ' + round + ' 次失败后仍应保留（可能是暂时性 409）')
+      } else {
+        while (Date.now() < deadline && fs.existsSync(stagePath)) {
+          await new Promise(r => setTimeout(r, 25))
+        }
+        assert.equal(fs.existsSync(stagePath), false, '第 3 次失败后必须清掉（该目标永远不可能成功）')
+      }
     }
   } finally {
     _internals.setStageCommitDelayMsForTests(null)

@@ -136,6 +136,8 @@ window.__ModuleLoader__.load({
       timeMonths: '{n} 个月前',
       timeYears: '{n} 年前',
       close: '关闭',
+      errorTimeout: '请求超时',
+      errorHttp: '请求失败（HTTP {status}）',
     }
     const en = {
       nav: 'Session manager',
@@ -236,6 +238,8 @@ window.__ModuleLoader__.load({
       timeMonths: '{n}mo ago',
       timeYears: '{n}y ago',
       close: 'Close',
+      errorTimeout: 'Request timed out',
+      errorHttp: 'Request failed (HTTP {status})',
     }
 
     /**
@@ -246,7 +250,7 @@ window.__ModuleLoader__.load({
      * @returns `'zh'` or `'en'`.
      */
     function activeLang() {
-      if (typeof document !== 'undefined' && document.documentElement !== null) {
+      if (typeof document !== 'undefined' && document.documentElement != null) {
         const primary = String(document.documentElement.lang || '').toLowerCase().split('-')[0]
         if (primary === 'zh' || primary === 'en') return primary
       }
@@ -272,7 +276,7 @@ window.__ModuleLoader__.load({
     function translate(key, vars) {
       const dict = activeLang() === 'zh' ? zh : en
       let text = dict[key]
-      if (text === undefined && localeService !== null && typeof localeService.translate === 'function') {
+      if (text === undefined && localeService != null && typeof localeService.translate === 'function') {
         const served = localeService.translate(NS, key)
         if (typeof served === 'string' && served !== key) text = served
       }
@@ -287,7 +291,7 @@ window.__ModuleLoader__.load({
     function useLocaleRevision() {
       const [, setRevision] = useState(0)
       useEffect(() => {
-        if (localeService === null || typeof localeService.subscribe !== 'function') return undefined
+        if (localeService == null || typeof localeService.subscribe !== 'function') return undefined
         return localeService.subscribe(() => setRevision((value) => value + 1))
       }, [])
     }
@@ -327,7 +331,8 @@ window.__ModuleLoader__.load({
 
     /** Absolute timestamp for the row tooltip. */
     function absoluteTime(ts) {
-      return Number.isFinite(ts) ? new Date(ts).toLocaleString() : ''
+      const tag = activeLang() === 'zh' ? 'zh-CN' : 'en-US'
+      return Number.isFinite(ts) ? new Date(ts).toLocaleString(tag) : ''
     }
 
     /**
@@ -336,20 +341,42 @@ window.__ModuleLoader__.load({
      * @returns nothing; rejects when the browser denies both paths.
      */
     async function copyText(text) {
-      if (typeof navigator !== 'undefined' && navigator.clipboard !== undefined && typeof navigator.clipboard.writeText === 'function') {
-        await navigator.clipboard.writeText(text)
-        return
+      const value = String(text)
+      let clipboardError = null
+      if (
+        typeof navigator !== 'undefined' &&
+        navigator &&
+        navigator.clipboard !== undefined &&
+        typeof navigator.clipboard.writeText === 'function'
+      ) {
+        try {
+          await navigator.clipboard.writeText(value)
+          return
+        } catch (error) {
+          // 权限拒绝/非安全上下文：继续尝试旧式 execCommand 兜底。
+          clipboardError = error
+        }
       }
-      if (typeof document === 'undefined') throw new Error('clipboard unavailable')
+      if (typeof document === 'undefined' || !document.body) {
+        throw clipboardError || new Error('clipboard unavailable')
+      }
       const area = document.createElement('textarea')
-      area.value = text
+      area.value = value
       area.style.position = 'fixed'
       area.style.opacity = '0'
       document.body.appendChild(area)
-      area.select()
-      const copied = document.execCommand('copy')
-      area.remove()
-      if (!copied) throw new Error('copy refused')
+      try {
+        if (typeof area.select === 'function') area.select()
+        const copied = typeof document.execCommand === 'function' && document.execCommand('copy')
+        if (!copied) throw clipboardError || new Error('copy refused')
+      } finally {
+        try {
+          if (typeof area.remove === 'function') area.remove()
+          else document.body.removeChild(area)
+        } catch {
+          /* 已移除 */
+        }
+      }
     }
 
     /**
@@ -358,34 +385,135 @@ window.__ModuleLoader__.load({
      * @param payload - JSON body.
      * @returns the `value` of the success envelope.
      */
-    async function api(method, payload) {
-      const controller = new AbortController()
-      const timer = setTimeout(() => controller.abort(), API_TIMEOUT_MS)
+    async function api(method, payload, options) {
+      // 0.80.6：旧环境没有 AbortController 时仍须有超时（Promise.race 兜底），
+      // 不能因为构造器缺失让所有 manager API 直接抛错。
+      // 0.80.8：可选的调用方 AbortSignal（重发/收起/卸载时取消旧连接），
+      // 无 AbortController 环境退化为只丢弃旧响应（代次守卫仍在）。
+      const external = options && options.signal && typeof options.signal === 'object' ? options.signal : null
+      const controller = typeof AbortController === 'function' ? new AbortController() : null
+      let timedOut = false
+      let aborted = false
+      let timer = null
+      let externalListener = null
+      const cleanupExternal = () => {
+        if (external && externalListener && typeof external.removeEventListener === 'function') {
+          try {
+            external.removeEventListener('abort', externalListener)
+          } catch {
+            /* noop */
+          }
+        }
+        externalListener = null
+      }
+      const timeoutPromise = new Promise((_, reject) => {
+        timer = setTimeout(() => {
+          timedOut = true
+          if (controller) {
+            try {
+              controller.abort()
+            } catch {
+              /* abort 失败仍由 race 拒绝 */
+            }
+          }
+          const error = new Error('request timed out')
+          error.name = 'AbortError'
+          reject(error)
+        }, API_TIMEOUT_MS)
+      })
+      let abortPromise = null
+      if (external) {
+        abortPromise = new Promise((_, reject) => {
+          const onAbort = () => {
+            aborted = true
+            if (controller) {
+              try {
+                controller.abort()
+              } catch {
+                /* abort 失败仍由 race 拒绝 */
+              }
+            }
+            const error = new Error('request aborted')
+            error.name = 'AbortError'
+            error.code = 'ABORT_ERR'
+            reject(error)
+          }
+          if (external.aborted) {
+            onAbort()
+            return
+          }
+          if (typeof external.addEventListener === 'function') {
+            externalListener = onAbort
+            external.addEventListener('abort', onAbort, { once: true })
+          }
+        })
+      }
+      let request = null
       try {
-        const response = await fetch(API_BASE + method, {
+        const init = {
           method: 'POST',
           headers: { 'content-type': 'application/json' },
           body: JSON.stringify(payload ?? {}),
-          signal: controller.signal,
-        })
+        }
+        if (controller) init.signal = controller.signal
+        else if (external) init.signal = external
+        request = Promise.resolve(fetch(API_BASE + method, init))
+        const races = [request, timeoutPromise]
+        if (abortPromise) races.push(abortPromise)
+        const response = await Promise.race(races)
         let body = null
         try {
           body = await response.json()
         } catch {
-          throw new Error(`HTTP ${response.status}`)
+          throw new Error(translate('errorHttp', { status: response.status }))
         }
         if (body === null || typeof body !== 'object' || body.ok !== true) {
-          const failure = new Error((body && body.error && body.error.message) || `HTTP ${response.status}`)
+          const failure = new Error(
+            (body && body.error && body.error.message) || translate('errorHttp', { status: response.status }),
+          )
           failure.code = body && body.error && body.error.code
           failure.status = response.status
           throw failure
         }
         return body.value
       } catch (error) {
-        if (error && error.name === 'AbortError') throw new Error('request timed out')
+        if (error && error.name === 'AbortError') {
+          if (aborted) throw error
+          throw new Error(translate('errorTimeout'))
+        }
         throw error
       } finally {
-        clearTimeout(timer)
+        cleanupExternal()
+        if (timer !== null) clearTimeout(timer)
+        if (timedOut && request) request.catch(() => {})
+      }
+    }
+
+    /**
+     * 校验并清洗一条会话列表行（0.80.8）：畸形网络字段（对象 title/cwd、非有限时间/
+     * 大小、非布尔 archived/running）直接渲染会让 React 抛错或产生 NaN 标签。
+     */
+    function normalizeSessionRow(row) {
+      const clean = { ...row }
+      for (const key of ['title', 'displayTitle', 'cwd', 'origin', 'parentId']) {
+        if (clean[key] !== undefined && typeof clean[key] !== 'string') delete clean[key]
+      }
+      if (!Number.isFinite(clean.createdAt)) clean.createdAt = 0
+      if (!Number.isFinite(clean.updatedAt)) clean.updatedAt = 0
+      if (!Number.isFinite(clean.sizeBytes)) clean.sizeBytes = 0
+      clean.archived = clean.archived === true
+      clean.running = clean.running === true
+      return clean
+    }
+
+    /** 校验并清洗 `agent-tools` 响应（0.80.6）：缺 tools 数组视为不可用而非渲染崩溃。 */
+    function normalizeAgentTools(value) {
+      if (!value || typeof value !== 'object' || Array.isArray(value) || !Array.isArray(value.tools)) {
+        throw new Error('invalid agent-tools response')
+      }
+      return {
+        ...value,
+        tools: value.tools.filter(tool => tool && typeof tool === 'object' && typeof tool.id === 'string'),
       }
     }
 
@@ -490,18 +618,19 @@ window.__ModuleLoader__.load({
 .ssm-title{font-size:14px;font-weight:500;line-height:20px;color:var(--dsw-alias-label-primary,#0f1115)}
 .ssm-sub{font-size:12px;line-height:18px;color:var(--dsw-alias-label-secondary,#61666b);margin-top:2px}
 .ssm-tabs{display:flex;gap:2px;border-bottom:1px solid var(--dsw-alias-border-l2,#e6e6e6)}
+.ssm-tabpanel{display:contents}
 .ssm-tab{border:0;background:transparent;color:var(--dsw-alias-label-secondary,#61666b);font:inherit;font-size:13px;line-height:18px;padding:6px 10px;border-bottom:2px solid transparent;border-radius:8px 8px 0 0;cursor:pointer}
 @media (hover:hover){.ssm-tab:hover{color:var(--dsw-alias-label-primary,#0f1115);background:var(--dsw-alias-interactive-bg-hover,rgba(128,128,128,.12))}}
-.ssm-tab.on{color:var(--dsw-accent-strong,#4d6bfe);border-bottom-color:var(--dsw-accent-strong,#4d6bfe);background:transparent}
+.ssm-tab.on{color:var(--dsw-alias-label-primary,#0f1115);border-bottom-color:var(--dsw-accent-strong,#4d6bfe);background:transparent}
 .ssm-toolbar{display:flex;flex-wrap:wrap;align-items:center;gap:6px 10px;min-height:28px}
 .ssm-view{display:inline-flex;gap:2px;background:var(--dsw-alias-interactive-bg-hover,rgba(128,128,128,.12));border-radius:8px;padding:2px}
 .ssm-view button{border:0;background:transparent;color:var(--dsw-alias-label-secondary,#61666b);font:inherit;font-size:12px;line-height:18px;padding:3px 10px;border-radius:6px;cursor:pointer}
 .ssm-view button.on{background:var(--dsw-alias-bg-layer-1,#fff);color:var(--dsw-alias-label-primary,#0f1115);box-shadow:0 1px 2px rgba(0,0,0,.12)}
 .ssm-search{flex:1;min-width:140px;box-sizing:border-box;background:var(--dsw-alias-bg-layer-1,#fff);border:1px solid var(--dsw-alias-border-l2,#e6e6e6);border-radius:8px;padding:4px 10px;font:inherit;font-size:13px;line-height:18px;color:var(--dsw-alias-label-primary,#0f1115);outline:none}
 .ssm-search:focus{border-color:var(--dsw-accent-strong,#4d6bfe)}
-.ssm-search::placeholder{color:var(--dsw-alias-label-tertiary,#8a8a8e)}
+.ssm-search::placeholder{color:var(--dsw-alias-label-secondary,#61666b)}
 .ssm-selectAll{display:inline-flex;align-items:center;gap:6px;font-size:13px;line-height:18px;color:var(--dsw-alias-label-secondary,#61666b);cursor:pointer}
-.ssm-count{font-size:12px;line-height:18px;color:var(--dsw-alias-label-tertiary,#8a8a8e);margin-left:auto}
+.ssm-count{font-size:12px;line-height:18px;color:var(--dsw-alias-label-secondary,#61666b);margin-left:auto}
 .ssm-btn{border:1px solid var(--dsw-alias-border-l2,#e6e6e6);background:transparent;color:var(--dsw-alias-label-primary,#0f1115);font:inherit;font-size:12px;line-height:18px;padding:4px 10px;border-radius:8px;cursor:pointer}
 .ssm-btn:hover{background:var(--dsw-alias-interactive-bg-hover,rgba(128,128,128,.12))}
 .ssm-btn[disabled]{opacity:.5;cursor:default}
@@ -510,14 +639,14 @@ window.__ModuleLoader__.load({
 .ssm-group{display:flex;align-items:center;gap:8px;padding:4px 8px;margin-top:6px}
 .ssm-group:first-child{margin-top:0}
 .ssm-groupTitle{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:12px;font-weight:500;color:var(--dsw-alias-label-secondary,#61666b)}
-.ssm-groupCount{flex:none;font-size:11px;color:var(--dsw-alias-label-tertiary,#8a8a8e)}
+.ssm-groupCount{flex:none;font-size:11px;color:var(--dsw-alias-label-secondary,#61666b)}
 .ssm-row{display:flex;align-items:center;gap:8px;min-height:34px;height:auto;padding:0 8px;border-radius:8px;user-select:none}
 @media (hover:hover){.ssm-row:hover{background:var(--dsw-alias-interactive-bg-hover,rgba(128,128,128,.12))}}
 .ssm-row.on{background:var(--dsw-alias-interactive-bg-hover,rgba(128,128,128,.12));box-shadow:inset 3px 0 0 var(--dsw-accent-strong,#4d6bfe)}
 .ssm-check{min-width:16px;height:auto;flex:none;display:inline-flex;align-items:center;justify-content:center}
 .ssm-check input{width:14px;height:14px;margin:0;cursor:pointer;accent-color:var(--dsw-accent-strong,#4d6bfe)}
 .ssm-badge{flex:none;font-size:11px;line-height:16px;padding:1px 6px;border-radius:6px;border:1px solid var(--dsw-alias-border-l2,#e6e6e6);color:var(--dsw-alias-label-secondary,#61666b);white-space:nowrap}
-.ssm-badge.current{border-color:var(--dsw-accent-strong,#4d6bfe);color:var(--dsw-accent-strong,#4d6bfe)}
+.ssm-badge.current{border-color:var(--dsw-accent-strong,#4d6bfe);color:var(--dsw-alias-label-primary,#0f1115)}
 .ssm-badge.sub{border-style:dashed}
 .ssm-titleCell{flex:1;min-width:0;display:flex;flex-direction:row;align-items:center;gap:5px;cursor:pointer}
 .ssm-titleCell:focus-visible{outline:2px solid var(--dsw-accent-strong,#4d6bfe);outline-offset:2px;border-radius:4px}
@@ -530,8 +659,8 @@ window.__ModuleLoader__.load({
 .ssm-treeChevron.open{transform:rotate(90deg)}
 .ssm-rowTitle{font-size:13px;line-height:17px;color:var(--dsw-alias-label-primary,#0f1115);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .ssm-rowTitle.expanded{white-space:normal;overflow:visible;text-overflow:clip;overflow-wrap:anywhere}
-.ssm-rowSub{font-size:11px;line-height:15px;color:var(--dsw-alias-label-tertiary,#8a8a8e);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.ssm-time{flex:none;font-size:11px;line-height:16px;color:var(--dsw-alias-label-tertiary,#8a8a8e);font-variant-numeric:tabular-nums}
+.ssm-rowSub{font-size:11px;line-height:15px;color:var(--dsw-alias-label-secondary,#61666b);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.ssm-time{flex:none;font-size:11px;line-height:16px;color:var(--dsw-alias-label-secondary,#61666b);font-variant-numeric:tabular-nums}
 .ssm-iconBtn{width:24px;height:24px;flex:none;display:inline-flex;align-items:center;justify-content:center;border:0;background:transparent;border-radius:6px;color:var(--dsw-alias-label-tertiary,#8a8a8e);cursor:pointer}
 @media (hover:hover){.ssm-iconBtn:hover{background:var(--dsw-alias-interactive-bg-hover,rgba(128,128,128,.12));color:var(--dsw-alias-label-primary,#0f1115)}}
 .ssm-iconBtn[disabled]{opacity:.45;cursor:default}
@@ -540,21 +669,21 @@ window.__ModuleLoader__.load({
 .ssm-details{margin:2px 0 6px 23px;padding:8px 10px 10px;border-left:2px solid var(--dsw-alias-border-l2,#e6e6e6);border-radius:0 8px 8px 0;background:var(--dsw-alias-bg-layer-1,#fff);display:flex;flex-direction:column;gap:8px;max-height:360px;overflow:auto}
 .ssm-detailGrid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:4px 16px}
 .ssm-detailItem{display:flex;align-items:center;justify-content:space-between;gap:12px;font-size:12px;line-height:18px}
-.ssm-detailLabel{flex:none;color:var(--dsw-alias-label-tertiary,#8a8a8e);font-size:12px;line-height:18px}
+.ssm-detailLabel{flex:none;color:var(--dsw-alias-label-secondary,#61666b);font-size:12px;line-height:18px}
 .ssm-detailValue{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--dsw-alias-label-primary,#0f1115);font-variant-numeric:tabular-nums}
 .ssm-sectionLabel{font-size:12px;font-weight:500;line-height:18px;color:var(--dsw-alias-label-secondary,#61666b)}
 .ssm-toolsPanel{display:flex;flex-direction:column;gap:8px;padding:4px 0}
 .ssm-toolsUnavailable{display:flex;align-items:center;gap:10px;flex-wrap:wrap}
 .ssm-toggles{display:flex;flex-direction:column;gap:4px}
-.ssm-agentToolsHint{font-size:12px;line-height:18px;color:var(--dsw-alias-label-tertiary,#8a8a8e)}
+.ssm-agentToolsHint{font-size:12px;line-height:18px;color:var(--dsw-alias-label-secondary,#61666b)}
 .ssm-toggleRow{display:flex;align-items:center;gap:8px;padding:6px 8px;border-radius:8px;cursor:pointer}
 @media (hover:hover){.ssm-toggleRow:hover{background:var(--dsw-alias-interactive-bg-hover,rgba(128,128,128,.12))}}
 .ssm-toggleRow input{width:14px;height:14px;margin:0;flex:none;accent-color:var(--dsw-accent-strong,#4d6bfe)}
 .ssm-toggleRow input:disabled{cursor:default}
 .ssm-toggleText{display:flex;flex-direction:column;gap:1px;min-width:0}
 .ssm-toggleTitle{font-size:13px;line-height:18px;color:var(--dsw-alias-label-primary,#0f1115)}
-.ssm-toggleDetail{font-size:12px;line-height:18px;color:var(--dsw-alias-label-tertiary,#8a8a8e)}
-.ssm-toggleState{margin-left:auto;flex:none;font-size:12px;line-height:18px;padding:1px 6px;border-radius:6px;border:1px solid var(--dsw-alias-border-l2,#e6e6e6);color:var(--dsw-alias-label-tertiary,#8a8a8e);white-space:nowrap}
+.ssm-toggleDetail{font-size:12px;line-height:18px;color:var(--dsw-alias-label-secondary,#61666b)}
+.ssm-toggleState{margin-left:auto;flex:none;font-size:12px;line-height:18px;padding:1px 6px;border-radius:6px;border:1px solid var(--dsw-alias-border-l2,#e6e6e6);color:var(--dsw-alias-label-secondary,#61666b);white-space:nowrap}
 .ssm-toggleState.on{border-color:var(--dsw-accent-strong,#4d6bfe);color:var(--dsw-accent-strong,#4d6bfe)}
 .ssm-chips{display:flex;flex-wrap:wrap;gap:4px}
 .ssm-chip{font-size:11px;line-height:16px;padding:2px 8px;border-radius:6px;background:var(--dsw-alias-interactive-bg-hover,rgba(128,128,128,.12));color:var(--dsw-alias-label-secondary,#61666b)}
@@ -578,8 +707,8 @@ window.__ModuleLoader__.load({
 @media (max-width:600px){.ssm-size{display:none}.ssm-time{font-size:10px;line-height:14px}.ssm-row{gap:6px}.ssm-rowSub{font-size:10px;line-height:14px}}
 .ssm-error{font-size:12px;line-height:18px;color:var(--dsw-alias-state-error-primary,#e5484d)}
 .ssm-notice{font-size:12px;line-height:18px;color:var(--dsw-alias-label-secondary,#61666b)}
-.ssm-hint{font-size:12px;line-height:18px;color:var(--dsw-alias-label-tertiary,#8a8a8e)}
-.ssm-empty{padding:20px 8px;text-align:center;font-size:13px;line-height:18px;color:var(--dsw-alias-label-tertiary,#8a8a8e)}
+.ssm-hint{font-size:12px;line-height:18px;color:var(--dsw-alias-label-secondary,#61666b)}
+.ssm-empty{padding:20px 8px;text-align:center;font-size:13px;line-height:18px;color:var(--dsw-alias-label-secondary,#61666b)}
 .ssm-overlay{position:fixed;inset:0;z-index:1200;background:rgba(15,17,21,.42);display:flex;align-items:center;justify-content:center;padding:16px}
 .ssm-dialog{box-sizing:border-box;width:min(92vw,540px);max-height:min(86vh,720px);overflow:auto;background:var(--dsw-alias-bg-layer-1,#fff);color:var(--dsw-alias-label-primary,#0f1115);border-radius:12px;box-shadow:0 18px 48px rgba(15,17,21,.28);padding:16px 18px;display:flex;flex-direction:column;gap:10px}
 .ssm-dialogTitle{font-size:14px;font-weight:500;line-height:20px}
@@ -588,7 +717,9 @@ window.__ModuleLoader__.load({
 .ssm-ack input{margin-top:2px;width:14px;height:14px;flex:none;accent-color:var(--dsw-alias-state-error-primary,#e5484d)}
 .ssm-dialogFoot{display:flex;justify-content:flex-end;gap:8px;margin-top:2px}
 .ssm-dialog .ssm-btn{font-size:13px;padding:5px 12px}
-.ssm-danger-solid{background:var(--dsw-alias-state-error-primary,#e5484d);border-color:var(--dsw-alias-state-error-primary,#e5484d);color:#fff}
+.ssm-danger-solid{background:var(--dsw-alias-state-error-primary,#e5484d);border-color:var(--dsw-alias-state-error-primary,#e5484d);color:#fff;background:color-mix(in srgb,var(--dsw-alias-state-error-primary,#e5484d) 75%,#000);border-color:color-mix(in srgb,var(--dsw-alias-state-error-primary,#e5484d) 75%,#000)}
+.ssm-danger-solid:hover{background:var(--dsw-alias-state-error-primary,#e5484d);background:color-mix(in srgb,var(--dsw-alias-state-error-primary,#e5484d) 75%,#000)}
+@supports (color:color-mix(in srgb,red 50%,blue)){.ssm-danger{color:color-mix(in srgb,var(--dsw-alias-state-error-primary,#e5484d) 55%,var(--dsw-alias-label-primary,#0f1115))}.ssm-error{color:color-mix(in srgb,var(--dsw-alias-state-error-primary,#e5484d) 55%,var(--dsw-alias-label-primary,#0f1115))}}
 `
 
     const CSS_TAG_ID = 'dsh-session-manager/SettingsSection.css'
@@ -633,27 +764,149 @@ window.__ModuleLoader__.load({
     }
 
     // --- dialog ------------------------------------------------------------------
+    function focusablesIn(root) {
+      if (!root || typeof root.querySelectorAll !== 'function') return []
+      const selector =
+        'button:not([disabled]),[href],input:not([disabled]),select:not([disabled]),textarea:not([disabled]),[tabindex]:not([tabindex="-1"])'
+      return Array.prototype.slice.call(root.querySelectorAll(selector)).filter(el => {
+        if (el.getAttribute('aria-hidden') === 'true') return false
+        return el.offsetWidth > 0 || el.offsetHeight > 0 || (typeof el.getClientRects === 'function' && el.getClientRects().length > 0)
+      })
+    }
+
+    function isolateFromBackground(overlay) {
+      if (!overlay || !overlay.parentElement || typeof document === 'undefined' || !document.body) return null
+      const chain = new Set()
+      let el = overlay
+      while (el && el !== document.body) {
+        chain.add(el)
+        el = el.parentElement
+      }
+      if (el !== document.body) return null
+      const hidden = []
+      for (const node of chain) {
+        const parent = node.parentElement
+        if (!parent || !parent.children) continue
+        for (const sib of Array.from(parent.children)) {
+          if (sib === node || chain.has(sib)) continue
+          if (sib.tagName === 'SCRIPT' || sib.tagName === 'STYLE' || sib.tagName === 'LINK') continue
+          hidden.push({ node: sib, inert: sib.getAttribute('inert'), aria: sib.getAttribute('aria-hidden') })
+          sib.setAttribute('inert', '')
+          sib.setAttribute('aria-hidden', 'true')
+        }
+      }
+      return () => {
+        for (const item of hidden) {
+          if (item.inert === null) item.node.removeAttribute('inert')
+          else item.node.setAttribute('inert', item.inert)
+          if (item.aria === null) item.node.removeAttribute('aria-hidden')
+          else item.node.setAttribute('aria-hidden', item.aria)
+        }
+      }
+    }
+
+    /** 元素当前是否适合作为焦点归还目标（已卸载/失能/不可见的不算）。 */
+    function canRestoreFocus(el) {
+      if (!el || el.isConnected === false || el.disabled === true || typeof el.focus !== 'function') return false
+      if (typeof el.tagName === 'string' && el.tagName.toUpperCase() === 'BODY') return false
+      if (el.hidden === true) return false
+      if (
+        typeof el.getClientRects === 'function'
+        && el.getClientRects().length === 0
+        && typeof el.offsetWidth === 'number'
+        && !(el.offsetWidth > 0)
+        && !(el.offsetHeight > 0)
+      ) return false
+      return true
+    }
+
+    /** 尝试聚焦；失败或目标不可用返回 false。 */
+    function restoreFocusTo(el) {
+      if (!canRestoreFocus(el)) return false
+      try {
+        el.focus()
+        return true
+      } catch {
+        return false
+      }
+    }
+
     /**
      * Portal dialog shared by the section's confirmations.
-     * @param props - open/title/body/footer/onClose.
+     * @param props - open/title/body/footer/onClose/returnFocus/fallbackFocus.
      * @returns the overlay, or null while closed.
      */
-    function Dialog({ open, title, children, footer, onClose }) {
+    function Dialog({ open, title, children, footer, onClose, returnFocus, fallbackFocus }) {
       const panelRef = useRef(null)
+      const overlayRef = useRef(null)
+      const triggerRef = useRef(null)
+      const onCloseRef = useRef(onClose)
+      const fallbackFocusRef = useRef(fallbackFocus)
+      onCloseRef.current = onClose
+      fallbackFocusRef.current = fallbackFocus
       useEffect(() => {
         if (!open) return undefined
+        const explicit = returnFocus
+        const active = typeof document !== 'undefined' ? document.activeElement : null
+        triggerRef.current = explicit && explicit.isConnected !== false
+          ? explicit
+          : active && active !== document.body && active !== document.documentElement
+            ? active
+            : null
+        const panel = panelRef.current
+        try {
+          if (panel && typeof panel.focus === 'function') panel.focus()
+        } catch {
+          /* 初始聚焦失败不阻断对话框 */
+        }
+        const restoreBackground = overlayRef.current ? isolateFromBackground(overlayRef.current) : null
         const onKey = (event) => {
           if (event.key === 'Escape') {
             event.stopPropagation()
-            onClose()
+            onCloseRef.current()
+            return
+          }
+          if (event.key !== 'Tab') return
+          const scope = panelRef.current
+          if (!scope) return
+          const nodes = focusablesIn(scope)
+          if (nodes.length === 0) {
+            event.preventDefault()
+            if (typeof scope.focus === 'function') scope.focus()
+            return
+          }
+          const first = nodes[0]
+          const last = nodes[nodes.length - 1]
+          const active = document.activeElement
+          if (active === scope || !(typeof scope.contains === 'function' ? scope.contains(active) : false)) {
+            event.preventDefault()
+            ;(event.shiftKey ? last : first).focus()
+          } else if (event.shiftKey && active === first) {
+            event.preventDefault()
+            last.focus()
+          } else if (!event.shiftKey && active === last) {
+            event.preventDefault()
+            first.focus()
           }
         }
         document.addEventListener('keydown', onKey, true)
-        return () => document.removeEventListener('keydown', onKey, true)
-      }, [open, onClose])
+        return () => {
+          document.removeEventListener('keydown', onKey, true)
+          if (restoreBackground) restoreBackground()
+          const trigger = triggerRef.current
+          triggerRef.current = null
+          if (!restoreFocusTo(trigger)) {
+            const fallback = typeof fallbackFocusRef.current === 'function'
+              ? fallbackFocusRef.current()
+              : fallbackFocusRef.current
+            restoreFocusTo(fallback)
+          }
+        }
+      }, [open])
       if (!open) return null
       const overlay = React.createElement('div', {
         className: 'ssm-overlay',
+        ref: overlayRef,
         onMouseDown: (event) => {
           if (event.target === event.currentTarget) onClose()
         },
@@ -662,6 +915,7 @@ window.__ModuleLoader__.load({
         role: 'dialog',
         'aria-modal': 'true',
         'aria-label': title,
+        tabIndex: -1,
         ref: panelRef,
       }, React.createElement('div', { className: 'ssm-dialogTitle' }, title),
       React.createElement('div', { className: 'ssm-dialogBody' }, children),
@@ -716,8 +970,17 @@ window.__ModuleLoader__.load({
         [translate('toolCalls'), stats.toolCalls ?? 0],
       ]
       const toolEntries = Object.entries(stats.toolCounts ?? {}).sort((a, b) => b[1] - a[1])
-      const fetches = Array.isArray(stats.fetches) ? stats.fetches : []
-      const files = Array.isArray(details.files) ? details.files : []
+      const fetches = Array.isArray(stats.fetches)
+        ? stats.fetches
+            .filter(fetch => fetch && typeof fetch === 'object' && !Array.isArray(fetch))
+            .map(fetch => ({
+              tool: typeof fetch.tool === 'string' ? fetch.tool : '',
+              query: typeof fetch.query === 'string' ? fetch.query : '',
+            }))
+        : []
+      const files = Array.isArray(details.files)
+        ? details.files.filter(file => file && typeof file === 'object' && typeof file.path === 'string' && file.path !== '')
+        : []
       const lineage = details.lineage ?? {}
       const toggleFile = (path) => {
         setSelectedFiles((previous) => {
@@ -764,10 +1027,10 @@ window.__ModuleLoader__.load({
         , React.createElement('div', { className: 'ssm-detailGrid' },
           React.createElement('div', { className: 'ssm-detailItem' },
             React.createElement('span', { className: 'ssm-detailLabel' }, translate('children')),
-            React.createElement('span', { className: 'ssm-detailValue' }, String((lineage.children ?? []).length))),
+            React.createElement('span', { className: 'ssm-detailValue' }, String(Array.isArray(lineage.children) ? lineage.children.length : 0))),
           React.createElement('div', { className: 'ssm-detailItem' },
             React.createElement('span', { className: 'ssm-detailLabel' }, translate('subagents')),
-            React.createElement('span', { className: 'ssm-detailValue' }, String((lineage.subagents ?? []).length)))))
+            React.createElement('span', { className: 'ssm-detailValue' }, String(Array.isArray(lineage.subagents) ? lineage.subagents.length : 0)))))
         , React.createElement('div', null,
           React.createElement('div', { className: 'ssm-toolbar' },
             React.createElement('div', { className: 'ssm-sectionLabel' }, translate('files')),
@@ -882,24 +1145,80 @@ window.__ModuleLoader__.load({
       const [titleExpanded, setTitleExpanded] = useState(() => new Set())
       const [details, setDetails] = useState(() => new Map())
       const [detailState, setDetailState] = useState(() => new Map())
+      // 0.80.7：请求代次 / 卸载守卫。reload 的旧响应与 openDetails 的旧响应
+      // 都可能在新请求之后落地，代次不匹配一律丢弃；卸载时作废全部在途请求。
+      const mountedRef = useRef(true)
+      const reloadSeqRef = useRef(0)
+      const detailsSeqRef = useRef(0)
+      const detailsReqRef = useRef(new Map())
+      // 0.80.8：可选 AbortController —— 重发 reload / 收起或重开详情 / 卸载时
+      // 取消旧连接（无 AbortController 宿主退化为只靠上面的代次守卫丢结果）。
+      const reloadAbortRef = useRef(null)
+      const detailsAbortRef = useRef(new Map())
+      const expandedRef = useRef(expanded)
+      expandedRef.current = expanded
+      const detailsRef = useRef(details)
+      detailsRef.current = details
+      const detailStateRef = useRef(detailState)
+      detailStateRef.current = detailState
       const [busy, setBusy] = useState(null)
       const [notice, setNotice] = useState(null)
       const [agentTools, setAgentTools] = useState(null)
       const [agentToolBusy, setAgentToolBusy] = useState(null)
       const [agentToolsReload, setAgentToolsReload] = useState(0)
+      // 0.80.25：开关请求同一时刻只允许一个在途；卸载/代次变化时旧响应作废。
+      const agentToolPendingRef = useRef(false)
+      const agentToolSeqRef = useRef(0)
+      const agentToolAbortRef = useRef(null)
+      // 0.80.26：批量归档/移出归档/删除同一时刻只允许一个任务在途；卸载时 abort。
+      const batchPendingRef = useRef(false)
+      const batchAbortRef = useRef(null)
       const [confirm, setConfirm] = useState(null)
       const [ack, setAck] = useState(false)
+      const tabRefs = useRef({})
 
       useEffect(() => {
         let cancelled = false
         setAgentTools(null)
         api('agent-tools')
-          .then((value) => { if (!cancelled) setAgentTools(value) })
+          .then((value) => {
+            const normalized = normalizeAgentTools(value)
+            if (!cancelled) setAgentTools(normalized)
+          })
           .catch((reason) => {
             if (!cancelled) setAgentTools({ available: false, tools: [], reason: reason instanceof Error ? reason.message : String(reason) })
           })
         return () => { cancelled = true }
       }, [agentToolsReload])
+
+      useEffect(() => {
+        mountedRef.current = true
+        return () => {
+          mountedRef.current = false
+          reloadSeqRef.current += 1
+          detailsSeqRef.current += 1
+          const abortWith = controller => {
+            if (!controller || typeof controller.abort !== 'function') return
+            try {
+              controller.abort()
+            } catch {
+              /* noop */
+            }
+          }
+          abortWith(reloadAbortRef.current)
+          reloadAbortRef.current = null
+          abortWith(agentToolAbortRef.current)
+          agentToolAbortRef.current = null
+          agentToolPendingRef.current = false
+          agentToolSeqRef.current += 1
+          abortWith(batchAbortRef.current)
+          batchAbortRef.current = null
+          batchPendingRef.current = false
+          for (const controller of detailsAbortRef.current.values()) abortWith(controller)
+          detailsAbortRef.current.clear()
+          detailsReqRef.current.clear()
+        }
+      }, [])
 
       const byId = sessionsState?.byId ?? {}
       const workspaceItems = Array.isArray(workspacesState?.items) ? workspacesState.items : []
@@ -924,7 +1243,7 @@ window.__ModuleLoader__.load({
         if (typeof cwd !== 'string' || cwd === '') return translate('groupUngrouped')
         for (const item of workspaceItems) {
           if (typeof item?.path === 'string' && item.path.replace(/[\\/]+$/, '') === cwd.replace(/[\\/]+$/, '')) {
-            return item.title ?? item.path
+            return typeof item.title === 'string' && item.title !== '' ? item.title : item.path
           }
         }
         const parts = cwd.split(/[\\/]/).filter(Boolean)
@@ -932,20 +1251,64 @@ window.__ModuleLoader__.load({
       }, [workspaceItems])
 
       const reload = useCallback(async () => {
+        const previousAbort = reloadAbortRef.current
+        if (previousAbort && typeof previousAbort.abort === 'function') {
+          try {
+            previousAbort.abort()
+          } catch {
+            /* 旧连接取消失败仍由代次守卫丢弃结果 */
+          }
+        }
+        const controller = typeof AbortController === 'function' ? new AbortController() : null
+        reloadAbortRef.current = controller
+        const seq = ++reloadSeqRef.current
         setPhase('loading')
         setError(null)
         try {
-          const value = await api('list')
-          const list = Array.isArray(value?.sessions) ? value.sessions : []
+          const value = await api('list', undefined, controller ? { signal: controller.signal } : undefined)
+          if (!mountedRef.current || seq !== reloadSeqRef.current) return
+          if (!value || typeof value !== 'object' || Array.isArray(value) || !Array.isArray(value.sessions)) {
+            throw new Error('invalid session list response')
+          }
+          const list = value.sessions
+            .filter(row => row && typeof row === 'object' && !Array.isArray(row) && typeof row.id === 'string' && row.id !== '')
+            .map(normalizeSessionRow)
           setRows(list)
           setPhase('ready')
         } catch (reason) {
+          if (!mountedRef.current || seq !== reloadSeqRef.current) return
           setError(reason instanceof Error ? reason.message : String(reason))
           setPhase('error')
+        } finally {
+          if (reloadAbortRef.current === controller) reloadAbortRef.current = null
         }
       }, [])
 
       useEffect(() => { void reload() }, [reload])
+
+      // 0.80.22：本页/其它标签页删除/恢复/永久删除会话后刷新列表，避免管理端
+      // 停留在过期的会话行（合并删除客户端直接派发 CHANGED_EVENT，跨页走 xtab）。
+      useEffect(() => {
+        const interesting = change => {
+          const kinds = change && Array.isArray(change.kinds) ? change.kinds : [change && change.kind]
+          return kinds.some(kind => kind === 'session-delete' || kind === 'session-restore' || kind === 'session-purge')
+        }
+        const onLocal = event => {
+          const detail = event && event.detail
+          if (interesting(detail)) void reload()
+        }
+        window.addEventListener('dsh-message-ops:changed', onLocal)
+        const offXtab =
+          typeof subscribeXtabChanges === 'function'
+            ? subscribeXtabChanges(change => {
+                if (interesting(change)) void reload()
+              })
+            : undefined
+        return () => {
+          window.removeEventListener('dsh-message-ops:changed', onLocal)
+          if (offXtab) offXtab()
+        }
+      }, [reload])
 
       /** Host rows enriched with the client store's fresher activity time. */
       const enrichedRows = useMemo(
@@ -1051,41 +1414,95 @@ window.__ModuleLoader__.load({
       }
 
       const toggleAgentTool = async (tool, enabled) => {
+        if (agentToolPendingRef.current) return
+        agentToolPendingRef.current = true
+        const seq = ++agentToolSeqRef.current
+        const controller = typeof AbortController === 'function' ? new AbortController() : null
+        agentToolAbortRef.current = controller
         setAgentToolBusy(tool.id)
         try {
-          const value = await api('set-agent-tool', { id: tool.id, enabled })
-          setAgentTools(value)
+          const value = await api(
+            'set-agent-tool',
+            { id: tool.id, enabled },
+            controller ? { signal: controller.signal } : undefined,
+          )
+          if (!mountedRef.current || seq !== agentToolSeqRef.current) return
+          setAgentTools(normalizeAgentTools(value))
           emitToast(translate(enabled ? 'agentToolEnabledToast' : 'agentToolDisabledToast', { tool: tool.tool }))
         } catch (reason) {
+          if (!mountedRef.current || seq !== agentToolSeqRef.current) return
           const message = reason instanceof Error ? reason.message : String(reason)
           emitToast(translate('agentToolFailed', { message }))
         } finally {
-          setAgentToolBusy(null)
+          if (agentToolAbortRef.current === controller) agentToolAbortRef.current = null
+          if (agentToolPendingRef.current && seq === agentToolSeqRef.current) agentToolPendingRef.current = false
+          if (mountedRef.current && seq === agentToolSeqRef.current) setAgentToolBusy(null)
         }
       }
 
       const openDetails = useCallback(async (row) => {
-        setExpanded((previous) => {
-          const next = new Set(previous)
-          if (next.has(row.id)) next.delete(row.id)
-          else next.add(row.id)
-          return next
-        })
-        if (expanded.has(row.id)) return
-        if (details.has(row.id) || detailState.get(row.id) === 'loading') return
-        setDetailState((previous) => new Map(previous).set(row.id, 'loading'))
-        try {
-          const value = await api('details', { sessionId: row.id })
-          setDetails((previous) => new Map(previous).set(row.id, value))
-          setDetailState((previous) => {
-            const next = new Map(previous)
-            next.delete(row.id)
-            return next
-          })
-        } catch (reason) {
-          setDetailState((previous) => new Map(previous).set(row.id, reason instanceof Error ? reason.message : String(reason)))
+        const id = row.id
+        const wasOpen = expandedRef.current.has(id)
+        const nextExpanded = new Set(expandedRef.current)
+        if (wasOpen) nextExpanded.delete(id)
+        else nextExpanded.add(id)
+        expandedRef.current = nextExpanded
+        setExpanded(nextExpanded)
+        const abortDetail = target => {
+          const pending = detailsAbortRef.current.get(target)
+          if (!pending) return
+          detailsAbortRef.current.delete(target)
+          if (typeof pending.abort !== 'function') return
+          try {
+            pending.abort()
+          } catch {
+            /* 旧连接取消失败仍由 token 丢弃结果 */
+          }
         }
-      }, [expanded, details, detailState])
+        if (wasOpen) {
+          // 收起时作废该行在途请求并清掉 loading/error；已缓存的详情保留。
+          abortDetail(id)
+          detailsReqRef.current.set(id, ++detailsSeqRef.current)
+          if (detailStateRef.current.has(id)) {
+            const nextState = new Map(detailStateRef.current)
+            nextState.delete(id)
+            detailStateRef.current = nextState
+            setDetailState(nextState)
+          }
+          return
+        }
+        if (detailsRef.current.has(id) || detailStateRef.current.get(id) === 'loading') return
+        // 同一条目已有在途请求（异常路径/同步重入）先取消旧连接。
+        abortDetail(id)
+        const token = ++detailsSeqRef.current
+        detailsReqRef.current.set(id, token)
+        const controller = typeof AbortController === 'function' ? new AbortController() : null
+        if (controller) detailsAbortRef.current.set(id, controller)
+        const loadingState = new Map(detailStateRef.current).set(id, 'loading')
+        detailStateRef.current = loadingState
+        setDetailState(loadingState)
+        try {
+          const value = await api('details', { sessionId: id }, controller ? { signal: controller.signal } : undefined)
+          if (!mountedRef.current || detailsReqRef.current.get(id) !== token) return
+          if (controller && detailsAbortRef.current.get(id) === controller) detailsAbortRef.current.delete(id)
+          const nextDetails = new Map(detailsRef.current).set(id, value)
+          detailsRef.current = nextDetails
+          setDetails(nextDetails)
+          const nextState = new Map(detailStateRef.current)
+          nextState.delete(id)
+          detailStateRef.current = nextState
+          setDetailState(nextState)
+        } catch (reason) {
+          if (controller && detailsAbortRef.current.get(id) === controller) detailsAbortRef.current.delete(id)
+          if (!mountedRef.current || detailsReqRef.current.get(id) !== token) return
+          const nextState = new Map(detailStateRef.current).set(
+            id,
+            reason instanceof Error ? reason.message : String(reason),
+          )
+          detailStateRef.current = nextState
+          setDetailState(nextState)
+        }
+      }, [])
 
       const deleteFilesOf = useCallback(async (row, paths) => {
         let deleted = 0
@@ -1112,43 +1529,88 @@ window.__ModuleLoader__.load({
       }, [reload])
 
       const runBatches = useCallback(async (kind, ids) => {
+        if (batchPendingRef.current) return
+        batchPendingRef.current = true
+        const controller = typeof AbortController === 'function' ? new AbortController() : null
+        batchAbortRef.current = controller
+        const options = controller ? { signal: controller.signal } : undefined
+        const stopped = () => !mountedRef.current || (controller !== null && controller.signal.aborted)
         const label = kind === 'delete' ? 'deleting' : kind === 'archive' ? 'archiving' : 'unarchiving'
         setBusy(label)
         setNotice(null)
         let ok = 0
         let fail = 0
-        for (let offset = 0; offset < ids.length; offset += BATCH_SIZE) {
-          const chunk = ids.slice(offset, offset + BATCH_SIZE)
-          for (const id of chunk) {
-            try {
-              if (kind === 'delete') await api('delete', { sessionId: id })
-              else if (kind === 'archive') await api('archive', { sessionId: id })
-              else await api('unarchive', { sessionId: id })
-              ok += 1
-            } catch (reason) {
-              // 0.78.0：删除父会话会级联删除它的子代理；若本次也勾选了那些子代理，
-              // 轮到它们时服务端返回 404 —— 视为已随父删除，不记失败。
-              if (kind === 'delete' && reason && reason.status === 404) ok += 1
-              else fail += 1
+        try {
+          for (let offset = 0; offset < ids.length && !stopped(); offset += BATCH_SIZE) {
+            const chunk = ids.slice(offset, offset + BATCH_SIZE)
+            for (const id of chunk) {
+              if (stopped()) break
+              try {
+                if (kind === 'delete') await api('delete', { sessionId: id }, options)
+                else if (kind === 'archive') await api('archive', { sessionId: id }, options)
+                else await api('unarchive', { sessionId: id }, options)
+                ok += 1
+              } catch (reason) {
+                if (stopped()) break
+                // 0.78.0：删除父会话会级联删除它的子代理；若本次也勾选了那些子代理，
+                // 轮到它们时服务端返回 404 —— 视为已随父删除，不记失败。
+                if (kind === 'delete' && reason && reason.status === 404) ok += 1
+                else fail += 1
+              }
             }
           }
+          if (!stopped()) await reload()
+        } finally {
+          if (batchAbortRef.current === controller) batchAbortRef.current = null
+          batchPendingRef.current = false
+          if (!stopped()) {
+            setBusy(null)
+            setSelected(new Set())
+            setConfirm(null)
+            setAck(false)
+            setNotice(translate('batchResult', { ok, fail }))
+          }
         }
-        setBusy(null)
-        setSelected(new Set())
-        setConfirm(null)
-        setAck(false)
-        setNotice(translate('batchResult', { ok, fail }))
-        await reload()
       }, [reload])
 
-      const openConfirm = (kind) => {
+      const openConfirm = (kind, event) => {
         const ids = [...selected]
         if (ids.length === 0) return
+        const fromEvent = event && event.currentTarget && typeof event.currentTarget.focus === 'function'
+          ? event.currentTarget
+          : null
+        const active = typeof document !== 'undefined' ? document.activeElement : null
+        const trigger = fromEvent !== null
+          ? fromEvent
+          : active !== null && active !== undefined && active !== document.body && active !== document.documentElement
+            ? active
+            : null
         setAck(false)
-        setConfirm({ kind, ids })
+        setConfirm({ kind, ids, trigger })
       }
 
       const runningSelected = confirm === null ? 0 : rows.filter((row) => confirm.ids.includes(row.id) && (summaryOf(row.id)?.running ?? row.running)).length
+
+      const selectTab = (key, focus) => {
+        setTab(key)
+        setSelected(new Set())
+        if (focus) {
+          const node = tabRefs.current[key]
+          if (node && typeof node.focus === 'function') node.focus()
+        }
+      }
+      const onTabKeyDown = (event, key) => {
+        const order = ['all', 'archived', 'tools']
+        const at = order.indexOf(key)
+        let next = at
+        if (event.key === 'ArrowRight') next = (at + 1) % order.length
+        else if (event.key === 'ArrowLeft') next = (at - 1 + order.length) % order.length
+        else if (event.key === 'Home') next = 0
+        else if (event.key === 'End') next = order.length - 1
+        else return
+        event.preventDefault()
+        selectTab(order[next], true)
+      }
 
       const confirmFooter = React.createElement(React.Fragment, null,
         React.createElement('button', { type: 'button', className: 'ssm-btn', onClick: () => { setConfirm(null); setAck(false) } }, translate('cancel')),
@@ -1198,22 +1660,24 @@ window.__ModuleLoader__.load({
             React.createElement('div', { className: 'ssm-title' }, translate('title')),
             React.createElement('div', { className: 'ssm-sub' }, translate(tab === 'tools' ? 'subtitleTools' : 'subtitle'))))
         , React.createElement('div', { className: 'ssm-tabs', role: 'tablist' },
-          React.createElement('button', {
-            type: 'button', role: 'tab', 'aria-selected': tab === 'all', className: `ssm-tab${tab === 'all' ? ' on' : ''}`,
-            onClick: () => { setTab('all'); setSelected(new Set()) },
-          }, translate('tabAll')),
-          React.createElement('button', {
-            type: 'button', role: 'tab', 'aria-selected': tab === 'archived', className: `ssm-tab${tab === 'archived' ? ' on' : ''}`,
-            onClick: () => { setTab('archived'); setSelected(new Set()) },
-          }, translate('tabArchived')),
-          React.createElement('button', {
-            type: 'button', role: 'tab', 'aria-selected': tab === 'tools', className: `ssm-tab${tab === 'tools' ? ' on' : ''}`,
-            onClick: () => { setTab('tools'); setSelected(new Set()) },
-          }, translate('tabTools')))
+          [['all', 'tabAll'], ['archived', 'tabArchived'], ['tools', 'tabTools']].map(([key, label]) =>
+            React.createElement('button', {
+              key,
+              type: 'button',
+              role: 'tab',
+              id: 'ssm-tab-' + key,
+              'aria-selected': tab === key,
+              'aria-controls': 'ssm-tabpanel',
+              tabIndex: tab === key ? 0 : -1,
+              ref: node => { tabRefs.current[key] = node },
+              className: `ssm-tab${tab === key ? ' on' : ''}`,
+              onClick: () => selectTab(key, false),
+              onKeyDown: event => onTabKeyDown(event, key),
+            }, translate(label))))
         , tab === 'tools' ? null : React.createElement('div', { className: 'ssm-toolbar' },
           React.createElement('div', { className: 'ssm-view' },
-            React.createElement('button', { type: 'button', className: view === 'workspace' ? 'on' : '', onClick: () => setView('workspace') }, translate('viewWorkspace')),
-            React.createElement('button', { type: 'button', className: view === 'flat' ? 'on' : '', onClick: () => setView('flat') }, translate('viewFlat')))
+            React.createElement('button', { type: 'button', 'aria-pressed': view === 'workspace', className: view === 'workspace' ? 'on' : '', onClick: () => setView('workspace') }, translate('viewWorkspace')),
+            React.createElement('button', { type: 'button', 'aria-pressed': view === 'flat', className: view === 'flat' ? 'on' : '', onClick: () => setView('flat') }, translate('viewFlat')))
           , React.createElement('input', {
             className: 'ssm-search',
             placeholder: translate('searchPlaceholder'),
@@ -1228,16 +1692,22 @@ window.__ModuleLoader__.load({
             translate('selectAll')),
           React.createElement('span', { className: 'ssm-count' }, translate('selectedCount', { n: selected.size })),
           tab === 'archived'
-            ? React.createElement('button', { type: 'button', className: 'ssm-btn', disabled: selected.size === 0 || busy !== null, onClick: () => openConfirm('unarchive') }, busy === 'unarchiving' ? translate('unarchiving') : translate('unarchive'))
-            : React.createElement('button', { type: 'button', className: 'ssm-btn', disabled: selected.size === 0 || busy !== null, onClick: () => openConfirm('archive') }, busy === 'archiving' ? translate('archiving') : translate('archive')),
+            ? React.createElement('button', { type: 'button', className: 'ssm-btn', disabled: selected.size === 0 || busy !== null, onClick: (event) => openConfirm('unarchive', event) }, busy === 'unarchiving' ? translate('unarchiving') : translate('unarchive'))
+            : React.createElement('button', { type: 'button', className: 'ssm-btn', disabled: selected.size === 0 || busy !== null, onClick: (event) => openConfirm('archive', event) }, busy === 'archiving' ? translate('archiving') : translate('archive')),
           React.createElement('button', {
             type: 'button',
             className: 'ssm-btn ssm-danger',
             disabled: selected.size === 0 || busy !== null,
-            onClick: () => openConfirm('delete'),
+            onClick: (event) => openConfirm('delete', event),
           }, busy === 'deleting' ? translate('deleting') : translate('delete')))
 
-        , notice !== null ? React.createElement('div', { className: 'ssm-notice' }, notice) : null
+        , React.createElement('div', {
+          className: 'ssm-tabpanel',
+          role: 'tabpanel',
+          id: 'ssm-tabpanel',
+          'aria-labelledby': 'ssm-tab-' + tab,
+        },
+        notice !== null ? React.createElement('div', { className: 'ssm-notice' }, notice) : null
         , error !== null
           ? React.createElement('div', { className: 'ssm-toolbar' },
             React.createElement('span', { className: 'ssm-error' }, error),
@@ -1262,7 +1732,8 @@ window.__ModuleLoader__.load({
                   : null
                 , group.entries.filter((entry) => !treeIndex.hidden(entry)).map(({ row, depth }) => {
                   const summary = summaryOf(row.id)
-                  const title = row.title ?? summary?.title ?? summary?.displayTitle ?? row.displayTitle ?? row.id
+                  const rawTitle = row.title ?? summary?.title ?? summary?.displayTitle ?? row.displayTitle ?? row.id
+                  const title = typeof rawTitle === 'string' || typeof rawTitle === 'number' ? String(rawTitle) : String(row.id)
                   const running = summary?.running ?? row.running
                   const isCurrent = normId(row.id) === currentId
                   const isSelected = selected.has(row.id)
@@ -1308,7 +1779,6 @@ window.__ModuleLoader__.load({
                       role: 'button',
                       tabIndex: 0,
                       'aria-expanded': titleOpen,
-                      'aria-label': title,
                       onKeyDown: (event) => {
                         if (event.key !== 'Enter' && event.key !== ' ') return
                         event.preventDefault()
@@ -1366,9 +1836,11 @@ window.__ModuleLoader__.load({
                       : null)
                 })
               )
-            ))
+            )))
         , React.createElement(Dialog, {
           open: confirm !== null,
+          returnFocus: confirm === null ? null : confirm.trigger,
+          fallbackFocus: () => tabRefs.current[tab] ?? (typeof document !== 'undefined' && typeof document.getElementById === 'function' ? document.getElementById('ssm-tab-' + tab) : null),
           title: confirm === null
             ? ''
             : translate(confirm.kind === 'delete' ? 'deleteConfirmTitle' : confirm.kind === 'archive' ? 'archiveConfirmTitle' : 'unarchiveConfirmTitle'),
@@ -1438,6 +1910,6 @@ window.__ModuleLoader__.load({
       }, ToastHost))
     }
 
-    return { apply, inject: ['slots'] }
+    return { apply, inject: ['slots'], __test: { Dialog } }
   },
 })

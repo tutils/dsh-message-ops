@@ -7,13 +7,29 @@
  * 假绿（常量定义行还在文件里，`assert.match(src, /xzv4MW_actions/)` 照样通过）。
  */
 import test from 'node:test'
+import { makeTempDir } from './_tmp.js'
 import assert from 'node:assert/strict'
+import { existsSync } from 'node:fs'
 import { readSource, blockAt, flat } from './_source.js'
+import { findHost } from './_host.js'
 
 const client = readSource('../src/client.js')
 const readIndex = () => readSource('../src/index.js')
 /** 剥掉注释后的代码（形态断言一律用它）。 */
 const code = src => src.replace(/\/\*[\s\S]*?\*\//g, '').replace(/^\s*\/\/.*$/gm, '')
+
+// 宿主哈希交叉验证用 `test/_host.js` 的可移植探测（DSH_HOST → /opt/dsh-*），
+// 不写死 Termux 路径；宿主缺失或最小宿主子集未装 UI 包时显式 skip。
+const HOST_INFO = findHost()
+const HOST_ROOT = HOST_INFO.root
+const HOST_CHAT_CLIENT = HOST_ROOT
+  ? `${HOST_ROOT}/node_modules/@deepseek-ai/dsh-client-ui-chat/lib/client.js`
+  : null
+const hostSkip = HOST_ROOT
+  ? existsSync(HOST_CHAT_CLIENT)
+    ? false
+    : `host ${HOST_ROOT} 未安装 @deepseek-ai/dsh-client-ui-chat（最小契约宿主子集不含 UI 包；完整宿主请设 DSH_HOST）`
+  : `host checkout not found: ${HOST_ROOT ?? 'null'} (set DSH_HOST)`
 
 // ═══════════════════════════════════════════════════════════════════════════
 // §1.6 + §2.2 · `__resolveSource` 纯写不读 → 改成「原因随 diag 进错误消息」
@@ -77,23 +93,23 @@ test('§2.4 `readOpsJson` 单点存在，且写操作 500 不再只报 HTTP xxx'
   // `throw new Error((data && data.error) || 'HTTP ' + res.status)` 时，上面那条
   // 断言**照样绿**（形态不同、病根相同 = 假绿灯）。改成锁「三套写法都不许复活」：
   const c = code(src)
-  // 唯一允许的例外：`sendEditAndRevert` —— 它是**可被单独抽取执行**的编排层
+  // 唯一允许的例外：`sendEditAndResend` —— 它是**可被单独抽取执行**的编排层
   // （contract-hardening 用 new Function 抽它断言时序），不能依赖模块级 helper。
   // 例外必须**有且只在**那一处，并且有注释说明；多一处就是漏改。
-  const sendBlock = blockAt(c, 'async function sendEditAndRevert')
-  assert.ok(sendBlock, '找不到 sendEditAndRevert（例外必须有明确的宿主，否则等于放行）')
+  const sendBlock = blockAt(c, 'async function sendEditAndResend')
+  assert.ok(sendBlock, '找不到 sendEditAndResend（例外必须有明确的宿主，否则等于放行）')
   const totalJsonCatch = (c.match(/\.json\(\)\.catch\(/g) || []).length
   const inSend = (sendBlock.match(/\.json\(\)\.catch\(/g) || []).length
-  assert.equal(inSend, 1, 'sendEditAndRevert 里应恰好保留 1 处内联读法（可抽取执行的代价）')
+  assert.equal(inSend, 1, 'sendEditAndResend 里应恰好保留 1 处内联读法（可抽取执行的代价）')
   assert.equal(
     totalJsonCatch,
     1,
-    `\`res.json().catch(...)\` 应只剩 sendEditAndRevert 那处例外，实际 ${totalJsonCatch} 处 —— ` +
+    `\`res.json().catch(...)\` 应只剩 sendEditAndResend 那处例外，实际 ${totalJsonCatch} 处 —— ` +
       `多出来的地方正是「500 页与 ok:false 压成同一个 null → 写操作只报 HTTP xxx」的病根`,
   )
   // 理由必须写在**源码注释**里（sendBlock 是剥注释后的代码，故对原文查）
-  const sendRaw = blockAt(src, 'async function sendEditAndRevert')
-  assert.ok(sendRaw, '找不到 sendEditAndRevert 原文')
+  const sendRaw = blockAt(src, 'async function sendEditAndResend')
+  assert.ok(sendRaw, '找不到 sendEditAndResend 原文')
   assert.match(sendRaw, /不许依赖模块级 helper|可被单独抽取执行/, '例外必须写明理由（否则下次有人照抄成习惯）')
   const rawStatusText = (c.match(/'HTTP ' \+ [a-z](\.status|\?\.status)/g) || []).length
   assert.equal(rawStatusText, 0, `还有 ${rawStatusText} 处直接拼 'HTTP ' + status（错误文案必须走 opsError 单点）`)
@@ -103,7 +119,9 @@ test('§2.4 `readOpsJson` 单点存在，且写操作 500 不再只报 HTTP xxx'
   // （计数会随收敛下降，既可能漏改也可能误伤），改成**按写动作逐个断言**：
   // 每个动作都必须经统一出口，出口内部必须真的走 readOpsJson + fetchWithTimeout。
   const uses = (c.match(/\breadOpsJson\(/g) || []).length
-  assert.ok(uses >= 6, `readOpsJson 消费点只有 ${uses} 处（收敛后写请求经 postWithLockRetry，其余同构点不得漏改）`)
+  // 0.80.3：restore/discard/redo 也改走 postWithLockRetry（内部 `.then(readOpsJson)`），
+  // 直接调用点由 6 降为 4（面板回收站、注入器兜底、回收站共享 x2）。
+  assert.ok(uses >= 4, `readOpsJson 消费点只有 ${uses} 处（收敛后写请求经 postWithLockRetry，其余同构点不得漏改）`)
   // 0.62.0：出口从面板内联提升为共享（60-session），面板与侧栏删除对话框共用。
   const helperAt = c.indexOf('var postWithLockRetry = async (url, payload, options) =>')
   assert.ok(helperAt > 0, '写请求统一出口 postWithLockRetry 必须存在（503 退避重试 + 超时的唯一实现）')
@@ -260,19 +278,13 @@ test('§3.1 宿主 hash 只在 HOST_CLS 定义一次，其余全部消费常量'
   // 消费点真的存在（不是抽了常量却没人用）
   const uses = (c.match(/HOST_CLS\.(actions|userRow|userStack|flowItem)/g) || []).length
   assert.ok(uses >= 4, `HOST_CLS 只有 ${uses} 处消费，抽常量等于没抽`)
-  // 与宿主安装版交叉验证（宿主目录可能不存在 → skip，不当失败）
-  const host =
-    '/data/data/com.termux/files/usr/lib/node_modules/@deepseek-ai/dsh/node_modules/@deepseek-ai/dsh-client-ui-chat/lib/client.js'
-  let hostSrc = null
-  try {
-    hostSrc = readSource(host)
-  } catch {
-    /* 宿主路径不存在（非本机/不同版本）→ 跳过交叉验证 */
-  }
-  if (hostSrc) {
-    assert.match(hostSrc, /xzv4MW_actions/, 'HOST_CLS.actions 必须仍存在于当前安装版宿主（hash 漂了就要跟着改）')
-    assert.match(hostSrc, /Sixlwa_userRow/, 'HOST_CLS.userRow 必须仍存在于当前安装版宿主')
-  }
+})
+
+test('§3.1 宿主 hash 与安装版宿主交叉验证', { skip: hostSkip }, () => {
+  assert.ok(HOST_CHAT_CLIENT && existsSync(HOST_CHAT_CLIENT), `宿主 chat 客户端不存在：${HOST_CHAT_CLIENT}`)
+  const hostSrc = readSource(HOST_CHAT_CLIENT)
+  assert.match(hostSrc, /xzv4MW_actions/, 'HOST_CLS.actions 必须仍存在于当前安装版宿主（hash 漂了就要跟着改）')
+  assert.match(hostSrc, /Sixlwa_userRow/, 'HOST_CLS.userRow 必须仍存在于当前安装版宿主')
 })
 
 // ═══════════════════════════════════════════════════════════════════════════
@@ -285,7 +297,7 @@ test('§1.6+§2.2 端到端：opsCommit 失败时错误消息含「为什么解�
   const fs = await import('node:fs')
   const os = await import('node:os')
   const path = await import('node:path')
-  process.env.DSH_HOME = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-msgops-auditlv2-'))
+  process.env.DSH_HOME = makeTempDir('dsh-msgops-auditlv2-')
   const { encodeSessionFile } = await import('../src/session-file.js')
   const { _internals } = await import('../src/index.js')
   const { OpsError } = await import('../src/ops-core.js')

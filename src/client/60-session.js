@@ -119,11 +119,11 @@
     }
 
     /**
-     * `sendEditAndRevert` 的可注入依赖面：测试用 `deps.openSessionById` 观测时序，
+     * `sendEditAndResend` 的可注入依赖面：测试用 `deps.openSessionById` 观测时序，
      * 生产路径就是 {@link safeOpenSession}（保留本名是为了不破坏既有注入契约）。
      */
     function openSessionById(sessionId) {
-      return safeOpenSession(sessionId, 'send-edit-revert')
+      return safeOpenSession(sessionId, 'send-edit-resend')
     }
 
     /**
@@ -156,10 +156,39 @@
     function fetchWithTimeout(url, init, timeoutMs, fetchImpl) {
       const limit = Number.isSafeInteger(timeoutMs) ? timeoutMs : 15000
       const doFetch = typeof fetchImpl === 'function' ? fetchImpl : fetch
-      if (typeof AbortController !== 'function') return doFetch(url, init)
-      const controller = new AbortController()
-      const timer = setTimeout(() => controller.abort(), limit)
-      return doFetch(url, Object.assign({}, init, { signal: controller.signal })).finally(() => clearTimeout(timer))
+      const controller = typeof AbortController === 'function' ? new AbortController() : null
+      const requestInit = controller ? Object.assign({}, init, { signal: controller.signal }) : init
+      let timedOut = false
+      let timer = null
+      // 0.80.6：缺少 AbortController 的旧环境也必须超时返回 —— 旧实现直接返回
+      // 裸 fetch，后端挂起时列表/搜索/详情会永久 loading。用 Promise.race 兜底，
+      // 有 AbortController 时仍照常 abort（保留既有 signal 行为）。
+      const timeoutPromise = new Promise((_, reject) => {
+        timer = setTimeout(() => {
+          timedOut = true
+          if (controller) {
+            try {
+              controller.abort()
+            } catch {
+              /* abort 失败仍由 race 拒绝 */
+            }
+          }
+          const err = new Error('request timed out')
+          err.name = 'AbortError'
+          err.code = 'ABORT_ERR'
+          reject(err)
+        }, limit)
+      })
+      let request
+      try {
+        request = Promise.resolve(doFetch(url, requestInit))
+      } catch (err) {
+        request = Promise.reject(err)
+      }
+      return Promise.race([request, timeoutPromise]).finally(() => {
+        if (timer !== null) clearTimeout(timer)
+        if (timedOut) request.catch(() => {})
+      })
     }
 
     /**
@@ -194,18 +223,79 @@
      * @param {string} sessionId 会话 id
      * @returns {number} 毫秒
      */
-    var __logBytesBySession = Object.create(null)
+    // 0.80.7：日志大小缓存必须有界 —— 原先裸对象只增不减，长会话切换会无限累积。
+    // 用 Map 的插入序做 LRU（写入/命中都移到最新），并给条目加 30 分钟 TTL；
+    // 会话删除时 emitChanged 再显式清掉对应条目。
+    const LOG_BYTES_TTL_MS = 30 * 60 * 1000
+    const LOG_BYTES_MAX = 64
+    var __logBytesBySession = new Map()
+    var pruneLogBytes = now => {
+      const t = now === undefined ? Date.now() : now
+      for (const [sid, entry] of __logBytesBySession) {
+        if (!entry || t - entry.at > LOG_BYTES_TTL_MS) __logBytesBySession.delete(sid)
+      }
+      while (__logBytesBySession.size > LOG_BYTES_MAX) {
+        const oldest = __logBytesBySession.keys().next().value
+        if (oldest === undefined) break
+        __logBytesBySession.delete(oldest)
+      }
+    }
     var noteLogBytes = (sessionId, bytes) => {
       const sid = barePanelSid(sessionId)
       if (!sid) return
-      if (Number.isSafeInteger(bytes) && bytes >= 0) __logBytesBySession[sid] = bytes
+      if (!Number.isSafeInteger(bytes) || bytes < 0) return
+      const now = Date.now()
+      pruneLogBytes(now)
+      __logBytesBySession.delete(sid)
+      __logBytesBySession.set(sid, { bytes, at: now })
+      pruneLogBytes(now)
     }
     var writeTimeoutMsFor = sessionId => {
       const sid = barePanelSid(sessionId)
-      const bytes = sid ? __logBytesBySession[sid] : undefined
+      if (!sid) return 15000
+      const entry = __logBytesBySession.get(sid)
+      if (!entry) return 15000
+      const now = Date.now()
+      if (now - entry.at > LOG_BYTES_TTL_MS) {
+        __logBytesBySession.delete(sid)
+        return 15000
+      }
+      // 命中刷新 LRU 顺序（Map 插入序即使用序）。
+      __logBytesBySession.delete(sid)
+      __logBytesBySession.set(sid, { bytes: entry.bytes, at: now })
+      const bytes = entry.bytes
       if (!Number.isSafeInteger(bytes) || bytes <= 0) return 15000
       const mb = Math.ceil(bytes / (1024 * 1024))
       return Math.min(60000, Math.max(15000, 15000 + mb * 4000))
+    }
+    var clearLogBytesForSession = sessionId => {
+      const sid = barePanelSid(sessionId)
+      if (sid) __logBytesBySession.delete(sid)
+    }
+    /**
+     * 0.80.8：按 CHANGED_EVENT / xtab 的 session-delete 详情清理日志大小提示缓存。
+     * 兼容无 sessionId（清空全表；这只是写超时提示，清空安全）和多 id（`sessionIds`）。
+     * @param {*} detail 事件 detail
+     * @returns {number} 清掉的条目数
+     */
+    var clearLogBytesByDeleteDetail = detail => {
+      if (!detail || typeof detail !== 'object' || detail.kind !== 'session-delete') return 0
+      const ids = []
+      if (typeof detail.sessionId === 'string' && detail.sessionId) ids.push(detail.sessionId)
+      if (Array.isArray(detail.sessionIds)) {
+        for (const raw of detail.sessionIds) if (typeof raw === 'string' && raw) ids.push(raw)
+      }
+      if (ids.length === 0) {
+        const n = __logBytesBySession.size
+        __logBytesBySession.clear()
+        return n
+      }
+      let cleared = 0
+      for (const id of ids) {
+        const sid = barePanelSid(id)
+        if (sid && __logBytesBySession.delete(sid)) cleared += 1
+      }
+      return cleared
     }
 
     var postWithLockRetry = async (url, payload, options) => {
@@ -292,6 +382,19 @@
       const kind = stage && stage.kind
       // restore 是「追加内容」，不改变任何既有行的可见性。
       if (kind === 'restore') return rows
+      // 0.80.9：无 stage 是常态（每次加载都调用）—— 单趟扫到没有本地 staged 行
+      // 就直接返回原引用，避免为整张行表分配 map 结果数组。
+      if (!kind) {
+        let hasStaged = false
+        for (let i = 0; i < rows.length; i++) {
+          const row = rows[i]
+          if (row && row.staged === true) {
+            hasStaged = true
+            break
+          }
+        }
+        if (!hasStaged) return rows
+      }
       let touched = false
       const next = rows.map(row => {
         if (!row || !Number.isSafeInteger(row.seq)) return row
@@ -299,23 +402,54 @@
         if (hit) {
           // 服务端在**全量**响应里也会带 `staged:true`（但没有 `shadowed`）——不能
           // 因为「已经有 staged 标记」就跳过，否则面板的 `!shadowed` 过滤会把它照常显示。
-          // 这里统一归一化成「staged + shadowed + 不可见」，并记住叠加前的真实遮蔽态。
-          if (row.staged === true && row.shadowed === true) return row
+          // 这里统一归一化成「staged + shadowed + 不可见 + own 归属」，并记住叠加前的
+          // 真实遮蔽态与归属字段（撤销/换目标时逐字段还原）。
+          if (
+            row.staged === true &&
+            row.shadowed === true &&
+            row.ownShadowed === true &&
+            row.editShadowed === false &&
+            row.visible === false
+          ) {
+            return row
+          }
           touched = true
+          const wasStaged = row.staged === true
           return {
             ...row,
             staged: true,
-            stagedWasShadowed: row.staged === true ? row.stagedWasShadowed === true : row.shadowed === true,
+            stagedWasShadowed: wasStaged ? row.stagedWasShadowed === true : row.shadowed === true,
+            stagedWasOwnShadowed: wasStaged && 'stagedWasOwnShadowed' in row ? row.stagedWasOwnShadowed : row.ownShadowed,
+            stagedWasEditShadowed: wasStaged && 'stagedWasEditShadowed' in row ? row.stagedWasEditShadowed : row.editShadowed,
+            stagedWasVisible: wasStaged && 'stagedWasVisible' in row ? row.stagedWasVisible : row.visible,
+            stagedWasStaged: wasStaged,
             shadowed: true,
             visible: false,
+            ownShadowed: true,
+            editShadowed: false,
           }
         }
         // stage 已撤销 / 换成了更早的目标：把**不再命中**的行还原。
         if (row.staged !== true) return row
         touched = true
-        const restored = { ...row, staged: false, visible: row.stagedWasShadowed !== true }
+        const restored = { ...row }
+        if (row.stagedWasStaged === true) restored.staged = true
+        else delete restored.staged
         restored.shadowed = row.stagedWasShadowed === true
+        restored.visible = 'stagedWasVisible' in row ? row.stagedWasVisible : restored.shadowed !== true
+        if ('stagedWasOwnShadowed' in row) {
+          if (typeof row.stagedWasOwnShadowed === 'boolean') restored.ownShadowed = row.stagedWasOwnShadowed
+          else delete restored.ownShadowed
+        }
+        if ('stagedWasEditShadowed' in row) {
+          if (typeof row.stagedWasEditShadowed === 'boolean') restored.editShadowed = row.stagedWasEditShadowed
+          else delete restored.editShadowed
+        }
         delete restored.stagedWasShadowed
+        delete restored.stagedWasOwnShadowed
+        delete restored.stagedWasEditShadowed
+        delete restored.stagedWasVisible
+        delete restored.stagedWasStaged
         return restored
       })
       return touched ? next : rows
@@ -397,6 +531,12 @@
     /** 当前会话的 composer 编辑器（宿主 `[data-composer-seat]` 内）；找不到返回 null。 */
     function composerEditor() {
       try {
+        // 0.80.19：真实 DOM 下复用稳健候选选择（可见/启用/排除面板与对话框，
+        // 同时支持 textarea 与 contenteditable）；旧收藏逻辑只在无 querySelectorAll
+        // 的极简桩/测试里作为兜底。
+        if (typeof document !== 'undefined' && document && typeof document.querySelectorAll === 'function') {
+          return findComposerTextarea()
+        }
         // 0.48.2：composer 在宿主 `[data-composer-seat]` 里（`[data-conversation-content]`
         // 的子节点），**不在** `[data-chat-flow]`（消息列）里 —— 旧实现只在消息列里
         // 找 contenteditable，恒 0 命中 → 发送成功后焦点掉到 body。
@@ -410,6 +550,122 @@
           null
         )
       } catch {
+        return null
+      }
+    }
+
+    /** 元素是否位于宿主聊天 composer 区域（稳定属性优先）。 */
+    function isComposerRegion(el) {
+      let node = el
+      while (node && node.nodeType === 1) {
+        if (node.hasAttribute) {
+          if (
+            node.hasAttribute('data-composer-seat') ||
+            node.hasAttribute('data-composer') ||
+            node.hasAttribute('data-conversation-content')
+          ) {
+            return true
+          }
+        }
+        node = node.parentElement
+      }
+      return false
+    }
+
+    /** 元素是否可作为 composer 回焦目标（textarea 或 contenteditable 输入区）。 */
+    function isComposerInputElement(el) {
+      const tag = String(el.tagName || '').toUpperCase()
+      if (tag === 'TEXTAREA') return true
+      const ceAttr = el.getAttribute ? el.getAttribute('contenteditable') : null
+      const ceProp = typeof el.contentEditable === 'string' ? el.contentEditable : null
+      if (ceAttr === 'false' || ceProp === 'false') return false
+      const hasInput = !!(el.hasAttribute && el.hasAttribute('data-composer-input'))
+      return ceAttr === 'true' || ceAttr === '' || ceProp === 'true' || hasInput
+    }
+    /** 输入区所属区域优先级：seat=2（真实 composer），其它 composer/conversation 容器=1，外部=0。 */
+    function composerRegionScore(el) {
+      let score = 0
+      let node = el
+      while (node && node.nodeType === 1) {
+        if (node.hasAttribute) {
+          if (node.hasAttribute('data-composer-seat')) return 2
+          if (
+            node.hasAttribute('data-composer-input') ||
+            node.hasAttribute('data-composer') ||
+            node.hasAttribute('data-conversation-content')
+          ) {
+            if (score < 1) score = 1
+          }
+        }
+        node = node.parentElement
+      }
+      return score
+    }
+    /** 可回焦的输入控件：可见、启用，且不在插件面板/对话框/隐藏或 inert 子树内。 */
+    function isUsableComposerInput(el) {
+      if (!el || el.nodeType !== 1) return false
+      if (!isComposerInputElement(el)) return false
+      if (el.disabled === true || (el.hasAttribute && el.hasAttribute('disabled'))) return false
+      if (el.getAttribute && el.getAttribute('aria-disabled') === 'true') return false
+      let node = el
+      while (node && node.nodeType === 1) {
+        if (node.hidden === true) return false
+        if (node.hasAttribute) {
+          if (node.hasAttribute('hidden') || node.hasAttribute('inert')) return false
+          if (node.getAttribute('aria-hidden') === 'true') return false
+        }
+        const cls = ' ' + String(node.className || (node.getAttribute && node.getAttribute('class')) || '') + ' '
+        if (cls.indexOf(' mopsPanel ') >= 0) return false
+        const role = node.getAttribute ? node.getAttribute('role') : null
+        if (role === 'dialog' || role === 'alertdialog') return false
+        const style = node.style
+        if (style && (style.display === 'none' || style.visibility === 'hidden' || style.visibility === 'collapse')) {
+          return false
+        }
+        if (typeof node.getClientRects === 'function') {
+          try {
+            if (node.getClientRects().length === 0) return false
+          } catch {
+            /* 布局信息读取失败时不据此否决候选 */
+          }
+        }
+        node = node.parentElement
+      }
+      return true
+    }
+
+    /**
+     * 0.80.14：稳健选择回焦输入区；0.80.16 起同时支持宿主 composer 的
+     * contenteditable（`[data-composer-seat] [data-composer-input]`），并按区域优先级
+     * 选目标（composer seat > 其它 composer/conversation 容器 > 外部 textarea 兜底）。
+     * 跳过不可用与 `.mopsPanel`/`[role=dialog]`/`[aria-hidden=true]`/`[inert]` 子树，
+     * 找不到可用目标时返回 null（调用方不强行聚焦）。
+     */
+    function findComposerTextarea() {
+      try {
+        if (typeof document === 'undefined' || !document || typeof document.querySelectorAll !== 'function') return null
+        const all = Array.from(document.querySelectorAll('textarea, [contenteditable], [data-composer-input]'))
+        let best = null
+        let bestScore = -1
+        for (const el of all) {
+          if (!isUsableComposerInput(el)) continue
+          const isTextarea = String(el.tagName || '').toUpperCase() === 'TEXTAREA'
+          let score = composerRegionScore(el)
+          // contenteditable 只接受明确属于 composer 的节点，避免命中消息/插件编辑器。
+          if (!isTextarea && score === 0) continue
+          if (!isTextarea && score === 1) {
+            const hasComposerCue =
+              (el.hasAttribute && el.hasAttribute('data-composer-input')) ||
+              !!(el.closest && el.closest('[data-composer], [data-composer-seat]'))
+            if (!hasComposerCue) continue
+          }
+          if (score > bestScore) {
+            best = el
+            bestScore = score
+          }
+        }
+        return best
+      } catch (e) {
         return null
       }
     }
@@ -560,13 +816,16 @@
       const summary = sessions && sessions.byId ? sessions.byId[sessionId] : undefined
       const running = summary ? summary.running === true : false
 
-      const openDialog = useCallback(() => {
-        window.dispatchEvent(
-          new CustomEvent(EVENT, {
-            detail: { sessionId, title: summary && summary.title ? summary.title : null, running },
-          }),
-        )
-      }, [sessionId, summary, running])
+      const openDialog = useCallback(
+        event => {
+          const detail = { sessionId, title: summary && summary.title ? summary.title : null, running }
+          const trigger = event && event.currentTarget
+          // 0.80.17：触摸点按不一定聚焦按钮，打开入口显式传入实际触发元素。
+          if (trigger && typeof trigger.focus === 'function') detail.trigger = trigger
+          window.dispatchEvent(new CustomEvent(EVENT, { detail }))
+        },
+        [sessionId, summary, running],
+      )
 
       return React.createElement(
         'button',

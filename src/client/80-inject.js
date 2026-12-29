@@ -14,6 +14,105 @@
     // 官方用户消息的动作行 = .xzv4MW_actions（含 Copy，height28，位于消息下方 16px），
     // 可见性由宿主 [data-actions-reveal] 控制。把按钮 append 进该行、与 Copy 同级同层，
     // 可见性天然继承宿主动作行（不再自己玩 hover）。0.6.0 的 absolute 覆盖教训见 README「历史事故记录」#2。
+    //
+    // 0.80.6：0.3.0-rc.3 / 0.4.0 宿主在官方动作行 Copy 与 Branch 之间提供了
+    // `conversation.chat.user-actions` 槽（owner 传 durable { messageId }）。
+    // 槽可用时按钮由 React 随官方栏同步渲染，不再依赖 200ms 后的 DOM 扫描；
+    // 旧宿主（无该槽声明，inject 不回调）与 steering 行继续走下面的 DOM 注入 fallback。
+    const USER_ACTIONS_SLOT = 'conversation.chat.user-actions'
+    const USER_ACTIONS_SLOT_ID = 'message-ops-user-actions'
+    var __mopsUserActionsSlotAvailable = false
+    var __mopsSlotRunRevert = null
+    var __mopsSlotRunEdit = null
+    var __mopsRequestScan = null
+    // 0.80.7：槽按钮共享受限状态（partial 只读尾窗 / 行表加载失败）。槽组件与注入器
+    // 不在同一个函数作用域，用最小订阅表在状态切换时触发槽重渲染（返回空）；
+    // 同时 removeUserActions 不再直接摘除 React 槽按钮，只摘插件自建 DOM 按钮。
+    var __mopsSlotBlocked = false
+    var __mopsSlotBlockedListeners = new Set()
+    var setSlotBlocked = value => {
+      const next = value === true
+      if (__mopsSlotBlocked === next) return
+      __mopsSlotBlocked = next
+      for (const fn of Array.from(__mopsSlotBlockedListeners)) {
+        try {
+          fn()
+        } catch {
+          /* 单个订阅方失败不影响其它槽实例 */
+        }
+      }
+    }
+    function useSlotBlocked() {
+      const [, setRev] = useState(0)
+      useEffect(() => {
+        const fn = () => setRev(v => v + 1)
+        __mopsSlotBlockedListeners.add(fn)
+        return () => {
+          __mopsSlotBlockedListeners.delete(fn)
+        }
+      }, [])
+      return __mopsSlotBlocked
+    }
+
+    /**
+     * 官方 `conversation.chat.user-actions` 条目：与 Copy / Branch 同排渲染
+     * 回撤（左）与铅笔（右）。点击仍走注入器闭包里的 `runUserRevert` /
+     * `runUserEdit`（同一套配对、busy、就地编辑链路），不另造第二条路径。
+     */
+    function UserActionsSlot(props) {
+      const messageId = props && props.messageId
+      const t = (props && props.t) || __t
+      useLocaleRevision()
+      const slotBlocked = useSlotBlocked()
+      useEffect(() => {
+        if (typeof __mopsRequestScan === 'function') __mopsRequestScan()
+      }, [messageId, props && props.sessionId])
+      if (messageId === undefined || messageId === null || messageId === '') return null
+      // 0.80.7：partial 只读尾窗或行表加载失败时，槽不渲染可点的死按钮。
+      if (slotBlocked) return null
+      const click = (kind, e) => {
+        if (e && typeof e.preventDefault === 'function') e.preventDefault()
+        if (e && typeof e.stopPropagation === 'function') e.stopPropagation()
+        const btn = e && e.currentTarget
+        if (!btn || btn.disabled) return
+        const block = typeof btn.closest === 'function' ? btn.closest('[data-chat-node-key]') : null
+        if (!block) return
+        const sid = props && props.sessionId
+        if (kind === 'revert') {
+          if (typeof __mopsSlotRunRevert === 'function') __mopsSlotRunRevert(btn, block, sid)
+        } else if (typeof __mopsSlotRunEdit === 'function') {
+          __mopsSlotRunEdit(btn, block, sid)
+        }
+      }
+      const revertSvg =
+        '<svg width="14" height="14" viewBox="0 0 16 16" fill="none"><path d="M2.5 8a5.5 5.5 0 1 0 1.6-3.9" stroke="currentColor" stroke-width="1.2"/><path d="M2.2 2.8v3h3" stroke="currentColor" stroke-width="1.2" stroke-linecap="round" stroke-linejoin="round"/></svg>'
+      const editSvg =
+        '<svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="none"><path fill="currentColor" fill-rule="evenodd" clip-rule="evenodd" d="M11.9 1.4a1.6 1.6 0 0 1 2.3 0l.4.4a1.6 1.6 0 0 1 0 2.3l-1 1-2.7-2.7 1-1ZM9.8 3.5l2.7 2.7-6.9 6.9a1 1 0 0 1-.4.2l-2.6.7a.5.5 0 0 1-.6-.6l.7-2.6a1 1 0 0 1 .2-.4l6.9-6.9Z"/></svg>'
+      return React.createElement(
+        React.Fragment,
+        null,
+        React.createElement('button', {
+          type: 'button',
+          className: 'mopsUserRevert',
+          'data-mops-slot': '1',
+          'data-mops-first': '1',
+          title: t('slot.revertPrivacyHint'),
+          'aria-label': t('slot.revert'),
+          onClick: e => click('revert', e),
+          dangerouslySetInnerHTML: { __html: revertSvg },
+        }),
+        React.createElement('button', {
+          type: 'button',
+          className: 'mopsUserEdit',
+          'data-mops-slot': '1',
+          title: t('slot.editHint'),
+          'aria-label': t('slot.edit'),
+          onClick: e => click('edit', e),
+          dangerouslySetInnerHTML: { __html: editSvg },
+        }),
+      )
+    }
+
     function installUserRevertInjector() {
       // 0.48.2（HMR 回归）：安装标记按**模块实例**判重，不再是布尔。
       // 同模块重复 apply（profile 重复 insert / 测试重复调用）→ 直接复用；
@@ -22,7 +121,7 @@
       // 写后不刷新），旧闭包却继续用旧模块的 `__currentSessionId` 打标 —— 切会话后
       // 整页按钮变「定位不到 seq」。
       const prevInstall = window.__MOPS_USER_REVERT_INSTALLED
-      if (prevInstall && prevInstall.token === MODULE_TOKEN) return
+      if (prevInstall && prevInstall.token === MODULE_TOKEN) return prevInstall
       if (prevInstall && typeof prevInstall.dispose === 'function') {
         try {
           prevInstall.dispose()
@@ -32,9 +131,10 @@
       }
       var disposed = false
       var disposers = []
-      window.__MOPS_USER_REVERT_INSTALLED = {
+      var install = {
         token: MODULE_TOKEN,
         dispose: () => {
+          if (disposed) return
           disposed = true
           for (const fn of disposers.splice(0)) {
             try {
@@ -43,15 +143,38 @@
               /* 单个清理失败不影响其余 */
             }
           }
+          try {
+            if (window.__MOPS_USER_REVERT_INSTALLED === install) delete window.__MOPS_USER_REVERT_INSTALLED
+          } catch {
+            /* 清理标记失败不影响已释放的资源 */
+          }
         },
       }
+      window.__MOPS_USER_REVERT_INSTALLED = install
       var rowsCache = { sid: null, rows: null, at: 0, running: false }
+      // 0.80.7：当前会话「无任何可用行表」的加载失败标记（仅用于槽按钮显隐）。
+      // 已有同一会话旧行表时继续沿用旧数据，不把按钮当死按钮隐藏。
+      var rowsFailureSid = null
+      var refreshSlotBlocked = () => {
+        const sid = __currentSessionId
+        if (!sid) {
+          setSlotBlocked(false)
+          return
+        }
+        const bare = bareSessionId(sid)
+        const sameCache = rowsCache && rowsCache.sid && bareSessionId(rowsCache.sid) === bare
+        const blocked = (sameCache && rowsCache.partial === true) || rowsFailureSid === bare
+        setSlotBlocked(blocked)
+      }
       // 0.73.0：索引快照的代数。只有**新响应**落地才递增，纯缓存复用沿用旧值；
       // `ensureAssign` 的签名包含它，保证「新索引到了」一定重跑一次配对。
       var surfaceIdxRev = 0
+      // 0.80.2：stage 摘要指纹（缓存命中路径据此发现 stage/cancel 变化并重新叠加）。
+      var stageKeyOf = st => (st ? String(st.kind || '') + '|' + String(st.seq) + '|' + (st.upToSeq == null ? '' : String(st.upToSeq)) : '')
       // 0.73.0：缺锚点强制刷新的节流（同一会话 500ms 内只绕一次读合并）。
       var missingForce = { sid: null, at: 0 }
-      __peekRowsCache = () => rowsCache
+      var peekRowsCache = () => rowsCache
+      __peekRowsCache = peekRowsCache
 
       /**
        * 用一份**完整行表**重建注入器缓存（`rowsCache`）并返回 node-key 索引。
@@ -81,6 +204,22 @@
         // （`revertRowsOf` 的 `{seq, sourceKind, fullText…}` 投影），不是全部消息行 ——
         // 全量视图行表只用于重建 node-key 索引；两个口径分清楚，别拿 allRows 直接顶替。
         const rows = revertRowsOf({ messages: allRows })
+        // 0.80.2：行缓存还要保留遮蔽归属（edit / own），否则编辑/回滚写成功后的
+        // 本地缓存行会丢掉 `editShadowed` / `ownShadowed`，被面板按旧 payload 规则
+        // 误归为「已回滚」或「宿主压缩」。旧 payload 没有这两个字段时保持缺省（不写
+        // false），`shadowKindOf` 才能继续按 revert 兼容回退。
+        {
+          const attrBySeq = new Map()
+          for (const m of allRows) {
+            if (m && Number.isSafeInteger(m.seq)) attrBySeq.set(m.seq, m)
+          }
+          for (const r of rows) {
+            const m = attrBySeq.get(r.seq)
+            if (!m) continue
+            if (typeof m.editShadowed === 'boolean') r.editShadowed = m.editShadowed
+            if (typeof m.ownShadowed === 'boolean') r.ownShadowed = m.ownShadowed
+          }
+        }
         // 合成 turn 的宿主过程行（「Completed in 1s」）藏行规则与取数同源。
         syncSyntheticTurnStyle(allRows, sideSid)
         // 0.52.0/0.55.0：只有「只读尾窗」才是真 partial（写会被 413 拒绝）。
@@ -91,10 +230,12 @@
           idx: idx,
           at: Date.now(),
           rev: rev,
+          stageKey: stageKeyOf(entry && entry.stage),
           running: !!(entry && entry.running === true),
           partial: partial,
           partialFromSeq: entry && Number.isSafeInteger(entry.partialFromSeq) ? entry.partialFromSeq : null,
         }
+        if (rowsFailureSid === sideSid) rowsFailureSid = null
         if (partial) {
           try {
             removeUserActions(document)
@@ -102,6 +243,7 @@
             /* never crash the UI */
           }
         }
+        refreshSlotBlocked()
         return idx
       }
 
@@ -116,29 +258,38 @@
         // rowsCache.sid 在两个键之间来回横跳，每次都是缓存未命中（白白多发 GET）。
         const sid = bareSessionId(sidIn)
         const sameSession = rowsCache.sid === sid && Array.isArray(rowsCache.rows)
+        const cached = peekPanelMessages(sid, 'full')
         // 0.52.0/0.55.0：只读尾窗（partial）没有可写目标，取数路径保持原样，
         // 也不拿「缺 seq」去触发刷新（尾窗本来就不覆盖全部消息）。
         if (sameSession && rowsCache.partial) return Promise.resolve(rowsCache)
+        // 0.80.2：panel 读缓存的 stage 变了（本地 stage/cancel 等）→ 不能复用旧
+        // rowsCache（它还是叠加前的可见性/按钮状态），必须重新 adopt。
+        const stageChanged = !!(cached && stageKeyOf(cached.stage) !== (rowsCache.stageKey || ''))
         // 0.73.0：8s 缓存只在**当前渲染块都能在索引里找到**时才复用。普通发送不会
         // 推进 __surfaceChangeAt，旧实现因此把「发送前的行表」当成终局复用到用户
         // 手动回撤/写盘/刷新之前 —— 新消息永远 unmatched（按钮暗、点了报定位不到）。
         // 点击路径（force）必须穿透 8s 缓存：running 状态是写前判断的一部分，
         // 旧快照里的 running=true 会把「回合已结束、可以回撤」误报成运行中。
-        if (!(opts && opts.force) && sameSession && Date.now() - rowsCache.at < 8000 && !anchorsMissingFromIndex(rowsCache.idx)) {
+        if (
+          !(opts && opts.force) &&
+          sameSession &&
+          !stageChanged &&
+          Date.now() - rowsCache.at < 8000 &&
+          !anchorsMissingFromIndex(rowsCache.idx)
+        ) {
           return Promise.resolve(rowsCache)
         }
         // 0.59.0：取数走 00-core 的**全量视图**增量缓存（贴条/注入器刷新同源）。
         // 命中游标时只回 `seq > since` 的增量行（前缀变化才 full:true），
         // 不再每次扫描都整表重拉；`cursor:null`（只读尾窗）自动退回全量。
         // 行表判据单点仍由 adoptSurfaceRows → buildIndex/revertRowsOf 同口径处理。
-        const cached = peekPanelMessages(sid, 'full')
         let forcedNow = false
         if (cached && cached.at >= __surfaceChangeAt) {
-          // 0.66.4（F6）：缓存条目只存 rows/data，没有 stage —— 这里补读一次
-          // stage 状态再并入，否则「缓存命中」路径下 staged 行仍是可点击的目标。
+          // 0.80.2：缓存条目现在自带 stage 摘要（loadPanelMessages 保存 / stage 变化
+          // 由 setPanelMessagesStage 更新），缓存命中路径按它重新叠加 staged 行。
           adoptSurfaceRows(sid, {
             ...cached,
-            stage: (cached.data && cached.data.stage) || null,
+            stage: (cached && cached.stage) || null,
             rev: sameSession ? rowsCache.rev : 0,
           })
           if (!(opts && opts.force) && (rowsCache.partial || !anchorsMissingFromIndex(rowsCache.idx))) {
@@ -161,7 +312,11 @@
           forcedNow = true
         }
         return loadPanelMessages(sid, 'full')
-          .then(({ data, rows }) => {
+          .then(result => {
+            // 0.80.16：请求在途期间被取代/删除/切会话/写代际作废时，loadPanelMessages
+            // 返回 stale:true；不得把旧行表 adopt 进来覆盖当前视图。
+            if (result && result.stale === true) return rowsCache
+            const { data, rows } = result
             adoptSurfaceRows(sid, {
               rows,
               stage: data && data.stage,
@@ -174,7 +329,12 @@
             })
             return rowsCache
           })
-          .catch(() => (rowsCache.sid === sid ? rowsCache : null))
+          .catch(() => {
+            if (rowsCache.sid === sid) return rowsCache
+            rowsFailureSid = bareSessionId(sid)
+            refreshSlotBlocked()
+            return null
+          })
       }
 
       // ═══ 0.9.1 宿主 node-key ↔ 日志 seq 的精确映射 ═══════════════════════════
@@ -371,6 +531,22 @@
       }
 
       /**
+       * 0.79.0：pending steering 气泡（`data-pending-steering="true"`）不是已落盘的用户消息：
+       * 它没有 `data-chat-node-key` / seq，只能走官方 `session/updateQueue` 撤回。
+       * 本地回显（`data-submission-echo`）同样没有 seq，且 Host 尚未接收入队：
+       * 两种都不是用户消息锚点，不得注入回滚/编辑按钮。
+       */
+      var isPendingSteeringRow = el => {
+        if (!el || typeof el.closest !== 'function') return false
+        return !!el.closest('[data-pending-steering]')
+      }
+      /** 本地提交回显（`data-submission-echo`）同样不是 durable 用户消息。 */
+      var isSubmissionEchoRow = el => {
+        if (!el || typeof el.closest !== 'function') return false
+        return !!el.closest('[data-submission-echo]')
+      }
+      var isNonDurableUserRow = el => isPendingSteeringRow(el) || isSubmissionEchoRow(el)
+      /**
        * 动作行 → **块级**用户消息锚点（0.48.2）。
        *
        * 宿主把用户发言渲染成 `data-chat-flow-kind="user"`（正常发送）或
@@ -390,6 +566,7 @@
        */
       var userAnchorOf = row => {
         if (!row || typeof row.closest !== 'function') return null
+        if (isNonDurableUserRow(row)) return null
         const keyed = row.closest('[data-chat-node-key]')
         if (keyed) {
           const flow = keyed.getAttribute('data-chat-flow-kind')
@@ -428,6 +605,7 @@
         }
         // 回退：属性锚点（宿主没渲染动作行时也能挂上）
         for (const k of document.querySelectorAll('[data-chat-flow-kind="user"], [data-chat-flow-kind="steering"]')) {
+          if (isNonDurableUserRow(k)) continue
           add(k.getAttribute('data-chat-node-key') ? k : k.closest('[data-chat-node-key]') || k)
         }
         return out
@@ -455,6 +633,12 @@
       // 只有 busy（写请求在途）才禁用，避免重复提交。
       var syncEnabled = (block, btn) => {
         if (!btn) return
+        // 0.80.2：已被遮蔽/隐藏（含 staged 行）的块上按钮不可用；缓存命中时
+        // applySurfaceVisibility 打完 hidden 后由 ensureAssign 同步到这里。
+        if (block && typeof block.hasAttribute === 'function' && block.hasAttribute('hidden')) {
+          btn.disabled = true
+          return
+        }
         // 0.18.0/0.20.0：两种按钮各有自己的提示文案（编辑按钮不能写 revert 的 hint）
         // 0.21.0：回滚按钮统一用「带隐私提示」的 title —— syncEnabled 会在
         // 注入后重设 title，若这里仍用 slot.revert 会覆盖掉 ensureBtn 里的隐私提示。
@@ -464,8 +648,8 @@
         if (ok) {
           // 🔴 0.26.0 红线：**铅笔任何时候都可点**。
           //
-          // 打开浮层是纯读（GET /text），不需要 idle；真正会被服务端 409 拦住的是
-          // 「撤销并发送」，那一层已经由浮层里的发送按钮 disabled + edit.running 拦住。
+          // 打开编辑框是纯读，不需要 idle；真正会被服务端 409 拦住的是
+          // 「保存并发送」，那一层已经由编辑框里的发送按钮 aria-disabled + edit.running 拦住。
           // 所以这里绝不允许出于「会话运行中」把入口 disabled —— 那正是用户投诉
           // 「运行时铅笔根本无法点击」的形态。
           //
@@ -522,7 +706,11 @@
       /** 块内全部插件按钮一起同步（回滚 / 编辑 / 分叉同一动作行）。 */
       var syncBlockButtons = block => {
         if (!block || !block.querySelectorAll) return
-        for (const b of block.querySelectorAll('.mopsUserRevert, .mopsUserEdit')) syncEnabled(block, b)
+        // 逐个选择器查询（不用逗号并集）：测试用极简 DOM 不支持逗号选择器，
+        // 且真实 DOM 结果等价。
+        for (const sel of ['.mopsUserRevert', '.mopsUserEdit']) {
+          for (const b of block.querySelectorAll(sel)) syncEnabled(block, b)
+        }
       }
       var assignSeqs = (sid, cache, anchors) => {
         const idx = cache && cache.idx
@@ -592,12 +780,27 @@
             assignSig = sigOf(sid, dataSig, rows.length, anchors)
           }
           applySurfaceVisibility(rows, idx)
+          // hidden 变了以后按钮状态也要同步（staged/遮蔽行不得留可用按钮）。
+          for (const b of anchors) syncBlockButtons(b)
+          // 0.80.2（P2-4）：宿主重建块后首次 scan 时 data-mops-seq 刚由本函数打上，
+          // 立即再试一次重挂编辑器（不能等下一次 scan）。
+          if (typeof rehydrateInlineEdit === 'function') rehydrateInlineEdit()
           return cache
         })
       // 0.7.0：点击时先**同步完成**配对（打标是异步 fetch 的结果，
       // 早先点在未打标的按钮上会静默失败 = 用户反馈的"点了没用"）。
-      var runUserRevert = (btn, block) => {
-        const rawSid = __currentSessionId
+      /** 从块上读取合法的 seq；缺失 / 空串 / 负数 / 非规范十进制整数返回 null（不得把缺失当成 0）。 */
+      var seqOfBlock = block => {
+        if (!block || typeof block.getAttribute !== 'function') return null
+        const raw = block.getAttribute('data-mops-seq')
+        if (raw == null) return null
+        const text = String(raw).trim()
+        if (!/^\d+$/.test(text)) return null
+        const seq = Number(text)
+        return Number.isSafeInteger(seq) ? seq : null
+      }
+      var runUserRevert = (btn, block, sidOverride) => {
+        const rawSid = sidOverride || __currentSessionId || currentConversationSessionId()
         if (!rawSid) return
         btn.disabled = true
         if (btn && btn.setAttribute) btn.setAttribute('data-mops-busy', '1')
@@ -630,8 +833,8 @@
             }
             // 0.9.1：seq 来自 node-key 精确查表，**不再**做文本前缀匹配验证
             // （旧的前缀包含匹配实测 4 条错 2 条 —— "继续" 命中 "继续，…"）。
-            const seq = Number(block.getAttribute('data-mops-seq'))
-            const row = rows && rows.find(r => r.seq === seq)
+            const seq = seqOfBlock(block)
+            const row = seq === null ? null : rows && rows.find(r => r.seq === seq)
             if (!row) {
               ensureAssign(rawSid, { force: true })
               notifyDone(__t('errorPrefix') + __t('slot.revertUnmatched'), 'error')
@@ -650,7 +853,7 @@
               // 用户看到「已回滚」却拿到空输入框（0.14.0 踩过的同一类静默失败）。
               // 0.17.0（冲突 C2）：按钮路径原先漏了「立刻标遮蔽」，
               // 导致刷新窗口内重复点击会拿已遮蔽的 seq 去 POST → 409。
-              markRowsShadowedFrom(row.seq, r.data && r.data.shadowedSeqs)
+              markRowsShadowedFrom(row.seq, r.data && r.data.shadowedSeqs, 'revert')
               // 收尾单点在 afterWrite（emitChanged / safeOpenSession / 重算隐藏）。
               // 0.23.0：回填失败要让用户知道（旧实现报「已回滚」却给出空输入框）。
               const filled = refillComposer(rawSid, row.seq)
@@ -680,7 +883,7 @@
        * 0.20.0 铅笔编辑按钮：与回滚**同一动作行**，插在回滚与分叉之间。
        *
        * 语义 = 在这条消息行里就地展开编辑区（0.28.0 起，不再是浮动层）；
-       * **点「撤销并发送」那一刻**才回撤并重发。点按钮本身零写操作。
+       * **点「保存并发送」那一刻**才写独立 edit marker 并重发。点按钮本身零写操作。
        *
        * 与 0.19.0 删掉的行内编辑的区别：那版只是把原文**回填 composer**
        * （`refillComposer`），跟回滚回填是同一件事，所以被判为重复入口而删除。
@@ -709,7 +912,7 @@
         //     形状正则来自 `HOST_CLS.actionsShape`（单点定义，避免再散落一份 hash 知识）。
         if (!host && typeof block.querySelectorAll === 'function') {
           for (const el of block.querySelectorAll('[class*="_actions"]')) {
-            if (isHostActionsRow(el)) {
+            if (isCredibleActionsRow(el, block)) {
               host = el
               break
             }
@@ -727,13 +930,377 @@
         return { host: host, created: true }
       }
 
+      var hasClassToken = (el, token) =>
+        String((el && el.className) || '')
+          .split(/\s+/)
+          .includes(token)
+      var insideNode = (el, root) => {
+        let n = el
+        while (n) {
+          if (n === root) return true
+          n = n.parentElement || n._parent || null
+        }
+        return false
+      }
+      /**
+       * 0.80.6：官方槽可用且该动作行里有槽挂载点/槽按钮时，按钮由 React 管；
+       * DOM 注入不得在官方行里再塞一份（否则 React 槽与 DOM 注入会各渲染一对）。
+       * steering 行的 extraActions 为 null（无槽容器）→ 仍走 DOM fallback。
+       */
+      var slotOwnsHost = host => {
+        if (__mopsUserActionsSlotAvailable !== true || !host || typeof host.querySelector !== 'function') return false
+        if (host.querySelector('[data-mops-slot="1"]')) return true
+        if (host.querySelector('[data-slot="' + USER_ACTIONS_SLOT + '"]')) return true
+        return false
+      }
+      /**
+       * 0.80.6：把已有按钮迁移/去重到官方动作行，并移除空的 `.mopsUserActionsRow`。
+       * 场景：
+       *   · 官方 Copy 行动作行晚于首次 scan 挂载：旧自建行里的按钮搬进官方行；
+       *   · React 重渲染后同时出现槽按钮与旧 DOM 按钮：优先保留槽按钮，删重复；
+       *   · 宿主替换动作行节点：新行没有按钮，由 ensureBtn/ensureEditBtn 重新创建。
+       * 无官方行动作行时不做任何事（保留自建行 fallback）。
+       */
+      var reconcileUserActionHost = block => {
+        if (!block || typeof block.querySelectorAll !== 'function') return
+        let host = block.querySelector('[class*="' + HOST_CLS.actions + '"]')
+        if (!host) {
+          for (const el of block.querySelectorAll('[class*="_actions"]')) {
+            if (isCredibleActionsRow(el, block)) {
+              host = el
+              break
+            }
+          }
+        }
+        if (!host) return
+        const collect = cls => Array.from(block.querySelectorAll('.' + cls))
+        const pick = (all, hostEl) => {
+          const inHost = all.filter(el => insideNode(el, hostEl))
+          const slot = inHost.find(el => el.getAttribute && el.getAttribute('data-mops-slot') === '1')
+          if (slot) return slot
+          if (inHost.length > 0) return inHost[0]
+          return all[0] || null
+        }
+        const allReverts = collect('mopsUserRevert')
+        const allEdits = collect('mopsUserEdit')
+        const revert = pick(allReverts, host)
+        const edit = pick(allEdits, host)
+        if (revert && !insideNode(revert, host)) host.appendChild(revert)
+        if (edit && !insideNode(edit, host)) host.appendChild(edit)
+        if (revert && edit) {
+          const pr = revert.parentElement || revert._parent
+          const pe = edit.parentElement || edit._parent
+          if (pr && pr === pe && pr.insertBefore && typeof pr.children !== 'undefined') {
+            const atR = Array.prototype.indexOf.call(pr.children, revert)
+            const atE = Array.prototype.indexOf.call(pr.children, edit)
+            if (atR > atE) pr.insertBefore(revert, edit)
+          }
+        }
+        for (const el of allReverts) {
+          if (el !== revert && typeof el.remove === 'function') el.remove()
+        }
+        for (const el of allEdits) {
+          if (el !== edit && typeof el.remove === 'function') el.remove()
+        }
+        for (const el of block.querySelectorAll('[class*="mopsUserActionsRow"]')) {
+          if (el === host || hasClassToken(el, 'mopsPendingActionsRow') || insideNode(el, host)) continue
+          if (typeof el.remove === 'function') el.remove()
+        }
+      }
+
+      // ═══ 0.79.0 · pending steering 气泡撤回入口 ═══════════════════════════════
+      // 官方 QueueDock 只给 next-turn 队列项提供删除按钮；next-step 的 pending
+      // steering 气泡由 `PendingSteeringBubble` 渲染，只有 Copy，没有撤回入口。
+      // 这里在气泡的宿主动作行追加「撤回」按钮，点击走官方 session/state +
+      // session/updateQueue（对应宿主 agent.inbox.remove），不改官方文件。
+      var pendingSteeringRowsOf = root => {
+        var out = []
+        try {
+          var found = (root || document).querySelectorAll('[data-pending-steering]')
+          for (var i = 0; i < found.length; i++) {
+            var row = found[i]
+            if (row.hasAttribute && row.hasAttribute('data-submission-echo')) continue
+            out.push(row)
+          }
+        } catch {
+          /* noop */
+        }
+        return out
+      }
+      var pendingBubbleText = row => {
+        if (!row || typeof row.querySelector !== 'function') return ''
+        var node = null
+        try {
+          node = row.querySelector('[data-message-bubble]') || row.querySelector('[class*="_bubble"]')
+        } catch {
+          node = null
+        }
+        var raw = node ? node.textContent : row.textContent
+        return String(raw == null ? '' : raw)
+      }
+      var normPendingText = text => String(text == null ? '' : text).replace(/\s+/g, ' ').trim()
+      var pendingQueueTextOf = item => {
+        var content = item && item.content
+        if (!Array.isArray(content)) return ''
+        var parts = []
+        for (var i = 0; i < content.length; i++) {
+          var b = content[i]
+          if (b && b.type === 'text' && typeof b.text === 'string') parts.push(b.text)
+        }
+        return parts.join('')
+      }
+      var pendingRpcIdOf = () => {
+        try {
+          if (typeof crypto !== 'undefined' && crypto && typeof crypto.randomUUID === 'function') return crypto.randomUUID()
+        } catch {
+          /* fallthrough */
+        }
+        return 'mops-' + Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 10)
+      }
+      var pendingRpcError = (message, status, code) => {
+        var err = new Error(message || 'rpc failed')
+        if (Number.isFinite(status)) err.status = status
+        if (code) err.code = code
+        return err
+      }
+      /** 官方 gateway RPC：POST /api/<method>，body = client-request。 */
+      var officialRpc = (method, request) =>
+        fetchWithTimeout(
+          '/api/' + method,
+          {
+            method: 'POST',
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({
+              type: 'client-request',
+              rpcId: pendingRpcIdOf(),
+              method: method,
+              payload: { args: { request: request } },
+            }),
+          },
+          15000,
+        ).then(res =>
+          Promise.resolve()
+            .then(() => res.json())
+            .catch(() => null)
+            .then(data => ({ status: Number(res.status) || 0, httpOk: res.ok === true, body: data })),
+        )
+      var ensurePendingActionsHost = row => {
+        var host = null
+        try {
+          var actions = row.querySelectorAll('[class*="_actions"]')
+          for (var i = 0; i < actions.length; i++) {
+            if (isCredibleActionsRow(actions[i], row)) {
+              host = actions[i]
+              break
+            }
+          }
+        } catch {
+          host = null
+        }
+        if (host) return host
+        try {
+          host = row.querySelector('[class*="mopsPendingActionsRow"]')
+        } catch {
+          host = null
+        }
+        if (host) return host
+        host = document.createElement('div')
+        host.className = 'mopsUserActionsRow mopsPendingActionsRow'
+        row.appendChild(host)
+        return host
+      }
+      /** 清掉旧版本误注入到 pending 气泡上的回滚/编辑按钮（HMR 后无需刷新页面）。 */
+      var cleanPendingRow = row => {
+        try {
+          var old = row.querySelectorAll('.mopsUserRevert')
+          for (var i = 0; i < old.length; i++) old[i].remove()
+          var oldEdit = row.querySelectorAll('.mopsUserEdit')
+          for (var j = 0; j < oldEdit.length; j++) oldEdit[j].remove()
+          var seqs = row.querySelectorAll('[data-mops-seq]')
+          for (var k = 0; k < seqs.length; k++) seqs[k].removeAttribute('data-mops-seq')
+          var unmatched = row.querySelectorAll('[data-mops-unmatched]')
+          for (var m = 0; m < unmatched.length; m++) unmatched[m].removeAttribute('data-mops-unmatched')
+          if (row.hasAttribute('data-mops-seq')) row.removeAttribute('data-mops-seq')
+          if (row.hasAttribute('data-mops-unmatched')) row.removeAttribute('data-mops-unmatched')
+        } catch {
+          /* noop */
+        }
+      }
+      var ensurePendingWithdrawBtn = row => {
+        // 0.79.1：本地提交回显（data-submission-echo）不在 Host 队列里，不能撤回；
+        // 悬停路径与 scan 路径都必须跳过它。
+        if (!row || (row.hasAttribute && row.hasAttribute('data-submission-echo'))) return null
+        var existing = row.querySelector('.mopsPendingWithdraw')
+        if (existing) {
+          if (existing.getAttribute('data-mops-pending-busy') !== '1') {
+            var hint = __t('pending.withdrawHint')
+            if (existing.title !== hint) existing.title = hint
+            var label = __t('pending.withdraw')
+            if (existing.getAttribute('aria-label') !== label) existing.setAttribute('aria-label', label)
+          }
+          return existing
+        }
+        cleanPendingRow(row)
+        var host = ensurePendingActionsHost(row)
+        var btn = document.createElement('button')
+        btn.type = 'button'
+        btn.className = 'mopsPendingWithdraw'
+        btn.title = __t('pending.withdrawHint')
+        btn.setAttribute('aria-label', __t('pending.withdraw'))
+        btn.innerHTML =
+          '<svg width="14" height="14" viewBox="0 0 16 16" fill="none"><path d="M2.5 8a5.5 5.5 0 1 0 1.6-3.9" stroke="currentColor" stroke-width="1.2"/><path d="M2.2 2.8v3h3" stroke="currentColor" stroke-width="1.2" stroke-linecap="round" stroke-linejoin="round"/></svg>'
+        btn.addEventListener('click', e => {
+          if (e && typeof e.preventDefault === 'function') e.preventDefault()
+          if (e && typeof e.stopPropagation === 'function') e.stopPropagation()
+          if (btn.disabled) return
+          runPendingWithdraw(btn, row)
+        })
+        host.appendChild(btn)
+        return btn
+      }
+      var runPendingWithdraw = (btn, row) => {
+        // 0.79.1：优先取气泡所在的会话容器（多面板/切换瞬间 dock 缓存可能还是上一个会话）。
+        var rawSid = pendingSessionIdOf(row)
+        if (!rawSid) {
+          notifyDone(__t('pending.failedUnavailable'), 'error')
+          return
+        }
+        if (btn.getAttribute('data-mops-pending-busy') === '1') return
+        btn.disabled = true
+        btn.setAttribute('data-mops-pending-busy', '1')
+        btn.setAttribute('aria-busy', 'true')
+        btn.title = __t('pending.withdrawing')
+        var release = () => {
+          if (btn && typeof btn.removeAttribute === 'function') {
+            btn.removeAttribute('data-mops-pending-busy')
+            btn.removeAttribute('aria-busy')
+          }
+          if (btn) {
+            btn.disabled = false
+            btn.title = __t('pending.withdrawHint')
+          }
+        }
+        var wanted = normPendingText(pendingBubbleText(row))
+        Promise.resolve()
+          .then(() => officialRpc('session/state', { sessionId: rawSid }))
+          .then(out => {
+            if (!out.httpOk || !out.body || out.body.type !== 'server-response') {
+              throw pendingRpcError('session/state failed (HTTP ' + out.status + ')', out.status)
+            }
+            var result = out.body.result
+            if (!result || result.ok !== true) {
+              var err = (result && result.error) || {}
+              throw pendingRpcError(err.message || err.code || 'session/state failed', out.status, err.code)
+            }
+            var value = result.value || {}
+            var queue = Array.isArray(value.queue) ? value.queue : []
+            var steering = []
+            for (var i = 0; i < queue.length; i++) {
+              var item = queue[i]
+              if (item && item.placement === 'steering' && typeof item.id === 'string' && item.id !== '') steering.push(item)
+            }
+            if (steering.length === 0) {
+              notifyDone(__t('pending.gone'), 'warn')
+              return undefined
+            }
+            var textMatches = []
+            for (var j = 0; j < steering.length; j++) {
+              if (normPendingText(pendingQueueTextOf(steering[j])) === wanted) textMatches.push(steering[j])
+            }
+            var target = null
+            if (textMatches.length === 1) target = textMatches[0]
+            else if (textMatches.length > 1) {
+              var sameTextRows = pendingSteeringRowsOf(document).filter(r => normPendingText(pendingBubbleText(r)) === wanted)
+              var textIndex = sameTextRows.indexOf(row)
+              if (textIndex >= 0 && textIndex < textMatches.length) target = textMatches[textIndex]
+            } else {
+              var rows = pendingSteeringRowsOf(document)
+              if (rows.length === steering.length) {
+                var index = rows.indexOf(row)
+                if (index >= 0) target = steering[index]
+              }
+            }
+            if (!target) {
+              notifyDone(__t('pending.unmatched'), 'warn')
+              return undefined
+            }
+            return officialRpc('session/updateQueue', {
+              sessionId: rawSid,
+              itemId: target.id,
+              action: { kind: 'remove' },
+            }).then(res => {
+              if (!res.httpOk || !res.body || res.body.type !== 'server-response') {
+                throw pendingRpcError('session/updateQueue failed (HTTP ' + res.status + ')', res.status)
+              }
+              var upd = res.body.result
+              if (!upd || upd.ok !== true) {
+                var uerr = (upd && upd.error) || {}
+                if (uerr.code === 'session/queue-item-not-found') {
+                  notifyDone(__t('pending.gone'), 'warn')
+                  return
+                }
+                throw pendingRpcError(uerr.message || uerr.code || 'session/updateQueue failed', res.status, uerr.code)
+              }
+              notifyDone(__t('pending.done'))
+            })
+          })
+          .catch(reason => {
+            var code = reason && reason.code
+            if (code === 'session/queue-item-not-found') {
+              notifyDone(__t('pending.gone'), 'warn')
+              return
+            }
+            if (code === 'session/not-found') {
+              notifyDone(__t('pending.unmatched'), 'warn')
+              return
+            }
+            notifyDone(errText(reason, __t('pending.failed')), 'error')
+          })
+          .finally(release)
+      }
+      var scanPendingSteering = () => {
+        try {
+          var rows = pendingSteeringRowsOf(document)
+          for (var i = 0; i < rows.length; i++) ensurePendingWithdrawBtn(rows[i])
+        } catch {
+          /* noop */
+        }
+      }
+      var pendingSessionIdOf = row => {
+        try {
+          var host = row && typeof row.closest === 'function' ? row.closest('[data-conversation-session]') : null
+          var sid = host && typeof host.getAttribute === 'function' ? host.getAttribute('data-conversation-session') : ''
+          if (sid) return sid
+        } catch {
+          /* noop */
+        }
+        return currentConversationSessionId()
+      }
+      /** 0.79.0：当前会话 id：dock 渲染时写的 `__currentSessionId` 优先，其次宿主会话容器属性。 */
+      var currentConversationSessionId = () => {
+        if (__currentSessionId) return __currentSessionId
+        try {
+          var host = document.querySelector('[data-conversation-session]')
+          var sid = host && typeof host.getAttribute === 'function' ? host.getAttribute('data-conversation-session') : ''
+          if (sid) return sid
+        } catch {
+          /* noop */
+        }
+        return ''
+      }
+
       var ensureEditBtn = block => {
         const { host } = ensureActionsHost(block)
         const existing = host.querySelector('.mopsUserEdit')
-        if (existing) return existing
+        if (existing) {
+          syncEnabled(block, existing)
+          return existing
+        }
+        if (slotOwnsHost(host)) return null
         const btn = document.createElement('button')
         btn.type = 'button'
         btn.className = 'mopsUserEdit'
+        btn.setAttribute('data-mops-dom', '1')
         btn.title = __t('slot.editHint')
         btn.setAttribute('aria-label', __t('slot.edit'))
         // 铅笔：官方 edit-outline 的几何（与分支图标同为 fill 几何，不用 stroke）
@@ -756,26 +1323,32 @@
        * 0.20.0 行内编辑入口：解析 seq → 在消息行里就地展开编辑区（0.28.0 起不再用浮层）。
        *
        * 这一步**纯读**：`ensureAssign` / `fetchRows` 只读 `/api/message-ops/messages`，
-       * 不发任何写请求、不改草稿。真正的写操作全在 `sendEditAndRevert` 里，
-       * 由用户在编辑框里点「发送并回撤」才触发。
+       * 不发任何写请求、不改草稿。真正的写操作全在 `sendEditAndResend` 里，
+       * 由用户在编辑框里点「保存并发送」才触发。
        */
-      var runUserEdit = (btn, block) => {
-        const sid = __currentSessionId
+      var runUserEdit = (btn, block, sidOverride) => {
+        const sid = sidOverride || __currentSessionId || currentConversationSessionId()
         if (!sid) return
+        // 0.80.2（P1-3）：保存中的编辑器不得被切换/收起（它还有在途发送）。
+        if (inlineEdit && typeof inlineEdit.isSaving === 'function' && inlineEdit.isSaving() === true) return
         // 同一条再点铅笔 = 立即收起（0.28.1：同步判断，不等 /messages 往返；
         // 等待期也不再把按钮 disabled —— disabled 会丢键盘焦点）。
         if (inlineEdit && inlineEdit.block === block) {
           closeInlineEdit()
           return
         }
+        // 0.80.2（P2-1）：同步置 busy，scan 的 syncEnabled 不会在加载窗口重新启用按钮。
+        if (btn && typeof btn.setAttribute === 'function') btn.setAttribute('data-mops-busy', '1')
         btn.disabled = true
         Promise.resolve()
           .then(() => ensureAssign(sid, { force: true }))
-          .then(() => fetchRows(sid, { force: true }))
+          // ensureAssign 内部已经走 fetchRows(force)；只有彻底取不到时才补一次兜底，
+          // 避免一次点击发出第二次 /messages（since 游标已被第一次更新 → 重复请求）。
+          .then(cache => cache || fetchRows(sid, { force: true }))
           .then(cache => {
             const rows = cache && cache.rows
-            const seq = Number(block.getAttribute('data-mops-seq'))
-            const row = rows && rows.find(r => r.seq === seq)
+            const seq = seqOfBlock(block)
+            const row = seq === null ? null : rows && rows.find(r => r.seq === seq)
             if (!row) {
               notifyDone(__t('errorPrefix') + __t('slot.editUnmatched'), 'error')
               return
@@ -805,10 +1378,15 @@
         // 官方动作行（含 Copy）：把按钮放到这一行里，与 Copy 同级
         const { host } = ensureActionsHost(block)
         let btn = host.querySelector('.mopsUserRevert')
-        if (btn) return btn
+        if (btn) {
+          syncEnabled(block, btn)
+          return btn
+        }
+        if (slotOwnsHost(host)) return null
         btn = document.createElement('button')
         btn.type = 'button'
         btn.className = 'mopsUserRevert'
+        btn.setAttribute('data-mops-dom', '1')
         // 0.21.0：行内回滚按钮不经过面板确认框，隐私告知必须挂在这里（hover 可见）
         btn.title = __t('slot.revertPrivacyHint')
         btn.setAttribute('aria-label', __t('slot.revert'))
@@ -840,17 +1418,25 @@
         try {
           const doc = root || document
           const nodes = doc.querySelectorAll('.mopsUserRevert, .mopsUserEdit, .mopsIeWrap')
-          for (const node of nodes) node.remove()
+          for (const node of nodes) {
+            // 0.80.7：槽按钮归 React 所有（data-mops-slot=1）。直接摘除会让 React 树
+            // 持有已脱落节点（后续重渲染/卸载可能抛 NotFoundError），改由槽组件
+            // 根据受限状态返回 null 与 syncEnabled 的 hidden 分支禁用。
+            if (node.getAttribute && node.getAttribute('data-mops-slot') === '1') continue
+            node.remove()
+          }
         } catch {
           /* 摘除失败不影响会话 */
         }
       }
       var ensureUserActions = block => {
-        // 0.20.0：铅笔回归，但语义变了 —— 独立编辑框 + 点「发送并回撤」才写，
+        if (block && typeof block.hasAttribute === 'function' && block.hasAttribute('hidden')) return
+        // 0.20.0：铅笔回归，但语义变了 —— 独立编辑框 + 点「保存并发送」才写独立 edit marker，
         // 不再是 0.18.0 那种「只回填 composer」的伪编辑。
         // 0.23.0：行内 fork 按钮已删 —— dsh 官方在 AI 回合尾部已有
         // sessions.fork（conversation.chat.assistant-actions / TurnTailNodeView）。
         // 分叉能力统一由官方按钮 + 面板 branch（同样走官方 sessions.fork）承担。
+        reconcileUserActionHost(block)
         const first = ensureBtn(block)
         ensureEditBtn(block)
         // 宿主重建动作行后旧按钮可能被替换：保证标记只落在第一颗上
@@ -863,6 +1449,7 @@
           }
           if (!marked) first.setAttribute('data-mops-first', '1')
         }
+        syncBlockButtons(block)
       }
       // 0.9.7（P0-2 读合并）/ 0.25.0（手感）：写操作后的兜底刷新 = **一次**真网络请求。
       //
@@ -882,7 +1469,7 @@
       // 否则旧闭包会把旧会话的 idx 刷到新 DOM 上。放在本片段内声明，
       // 使按片段抽取执行的测试（perf-handfeel 1c/1d）也能拿到它。
       var refreshEpoch = 0
-      __refreshSurface = sid => {
+      var refreshSurface = sid => {
         const id = sid || __currentSessionId
         if (!id) return
         if (rowsCache) rowsCache.at = 0 // 强制重取权威数据
@@ -906,7 +1493,7 @@
               //     （只读尾窗）或前缀变化时才是一次全量。
               const cached = peekPanelMessages(id, 'full')
               if (cached && cached.at >= __surfaceChangeAt) {
-                const idx = adoptSurfaceRows(id, { ...cached, stage: (cached.data && cached.data.stage) || null })
+                const idx = adoptSurfaceRows(id, { ...cached, stage: (cached && cached.stage) || null })
                 applySurfaceVisibility(document, idx)
                 // 广播刷新只更新行表与藏行；按钮打标、就地编辑区的结算都要等 scan。
                 // 不在这里补一拍，被回滚的目标会留下一个藏在 `hidden` 块里的编辑器：
@@ -915,8 +1502,11 @@
                 return
               }
               loadPanelMessages(id, 'full')
-                .then(({ data, rows }) => {
+                .then(result => {
                   if (epoch !== refreshEpoch) return
+                  // 0.80.16：作废响应（stale:true）不得 adopt 旧行表或重算隐藏。
+                  if (result && result.stale === true) return
+                  const { data, rows } = result
                   const idx = adoptSurfaceRows(id, {
                     rows,
                     stage: data && data.stage,
@@ -941,14 +1531,18 @@
           Math.max(0, refreshDeadline - now),
         )
       }
+      __refreshSurface = refreshSurface
       var scan = () => {
         try {
           if (disposed) return
           const sid = __currentSessionId
           if (!sid) return
+          refreshSlotBlocked()
           // 0.52.0：尾窗只读会话不注入任何动作按钮（写操作会被服务端 413 拒绝）。
           if (rowsCache && rowsCache.partial && bareSessionId(rowsCache.sid) === bareSessionId(sid)) {
             removeUserActions(document)
+            // 0.79.0：只读尾窗会话仍可撤回 pending steering（宿主 updateQueue 不写会话日志）。
+            scanPendingSteering()
             return
           }
           const blocks = userAnchors()
@@ -958,10 +1552,14 @@
             // 用缓存值，零额外请求。
             syncBlockButtons(b)
           }
+          // 0.79.0：pending steering 气泡（next-step 队列）走 updateQueue 撤回，与已落盘消息分开处理。
+          scanPendingSteering()
           // 0.28.0：宿主重建消息块后把就地编辑区挂回去（文本随元素保留）。
           rehydrateInlineEdit()
           // 运行态随宿主刷新（编辑器开着时会话开始/停止运行）
           paintInlineEdit()
+          // 0.80.2：重试 UI 按当前会话同步（切会话后不把旧会话的重试条留在屏上）
+          syncEditRetryUi()
           // 0.9.1：**始终**刷新（原先只在按钮未打标时刷）——
           // 打标后 transcript 再变化（openSession 重建 / 分页 / restore 重放）
           // 就再也不会重算隐藏，导致「界面停在旧状态，必须重载页面才对」。
@@ -970,11 +1568,33 @@
           /* 注入失败不影响会话 */
         }
       }
+      var slotRequestScan = () => {
+        if (!disposed) scan()
+      }
+      var slotRunRevert = (btn, block, sid) => runUserRevert(btn, block, sid)
+      var slotRunEdit = (btn, block, sid) => runUserEdit(btn, block, sid)
+      __mopsRequestScan = slotRequestScan
+      __mopsSlotRunRevert = slotRunRevert
+      __mopsSlotRunEdit = slotRunEdit
+      disposers.push(() => {
+        if (__mopsRequestScan === slotRequestScan) __mopsRequestScan = null
+        if (__mopsSlotRunRevert === slotRunRevert) __mopsSlotRunRevert = null
+        if (__mopsSlotRunEdit === slotRunEdit) __mopsSlotRunEdit = null
+      })
       // 触发：hover / 滚动 / DOM 变化 / 变更事件
       var onMouseover = e => {
         try {
           if (disposed) return
           if (!e || !e.target || !e.target.closest) return
+          // 0.79.0：pending steering 气泡的撤回入口（宿主可能只重渲染气泡本身，
+          // 不重走 scan）；与用户动作按钮共用同一个 mouseover 监听，避免重复挂监听。
+          var pendingRow = e.target.closest('[data-pending-steering]')
+          if (pendingRow) {
+            if (!(pendingRow.hasAttribute && pendingRow.hasAttribute('data-submission-echo'))) {
+              ensurePendingWithdrawBtn(pendingRow)
+            }
+            return
+          }
           if (!__currentSessionId) return
           // 0.48.2：不再把 `Sixlwa_userRow` 这个**全 hash** 写进选择器（宿主换构建即失配）。
           // 稳定属性 user/steering 在前，`_userRow` 后缀只当 hash-immune 候选；
@@ -1002,18 +1622,25 @@
       // 不改成 MO 的 scheduleScan()（200ms 尾随）：那是为「宿主重建块」服务的防抖，
       // 拿它接滚动会让藏行/打标慢半拍，手感更差。
       var rafPending = false
+      var rafHandle = null
       var onScroll = () => {
-        if (rafPending) return
+        if (disposed || rafPending) return
         rafPending = true
         var run = () => {
+          rafHandle = null
           rafPending = false
+          if (disposed) return
           scan()
         }
         // 老宿主/测试环境没有 rAF 时退回宏任务，语义仍是「合并到下一拍」
         try {
-          if (typeof window.requestAnimationFrame === 'function') window.requestAnimationFrame(run)
-          else setTimeout(run, 16)
+          if (typeof window.requestAnimationFrame === 'function') {
+            rafHandle = { kind: 'raf', id: window.requestAnimationFrame(run) }
+          } else {
+            rafHandle = { kind: 'timeout', id: setTimeout(run, 16) }
+          }
         } catch {
+          rafHandle = null
           rafPending = false
           scan()
         }
@@ -1035,7 +1662,7 @@
         // ④ `data-chat-flow-kind` / `class*` 只认 **added/removed 节点**（attributeFilter
         //    不含 className 与 flow-kind，见下方 observe 选项）；hash 单点见 HOST_CLS。
         var MO_SEL =
-          '[data-chat-node-key],[data-chat-flow-kind="user"],[class*="' + HOST_CLS.actions + '"],[class*="_actions"],[class*="_userRow"],[data-turn-tail]'
+          '[data-chat-node-key],[data-chat-flow-kind="user"],[class*="' + HOST_CLS.actions + '"],[class*="_actions"],[class*="_userRow"],[data-turn-tail],[data-pending-steering]'
         var scanPendingSince = 0
         var scheduleScan = () => {
           var now = Date.now()
@@ -1094,22 +1721,55 @@
       } catch {
         /* noop */
       }
-      var onChanged = () => {
+      var onChanged = event => {
         try {
           document.querySelectorAll('[data-mops-seq]').forEach(b => b.removeAttribute('data-mops-seq'))
         } catch {
           /* noop */
         }
+        try {
+          var detail = event && event.detail
+          if (
+            detail &&
+            detail.kind === 'session-delete' &&
+            detail.sessionId &&
+            typeof dropStagedDraftsForSession === 'function'
+          ) {
+            dropStagedDraftsForSession(detail.sessionId)
+          }
+        } catch {
+          /* 草稿追踪清理失败不影响视图刷新 */
+        }
       }
       window.addEventListener(CHANGED_EVENT, onChanged)
       disposers.push(() => window.removeEventListener(CHANGED_EVENT, onChanged))
+      // 0.80.2：会话切换事件 → 重试 UI 立即同步（不依赖下一次 scan 的时机）。
+      var onSessionChangedForRetry = () => {
+        try {
+          syncEditRetryUi()
+          refreshSlotBlocked()
+        } catch {
+          /* noop */
+        }
+      }
+      window.addEventListener(SESSION_EVENT, onSessionChangedForRetry)
+      disposers.push(() => window.removeEventListener(SESSION_EVENT, onSessionChangedForRetry))
+      // HMR/卸载清理独立重试 UI 与待重试状态（不泄漏 DOM/状态）。
+      disposers.push(() => disposeEditRetryUi())
       // 0.59.0：其它标签页/窗口写盘成功 → 摘掉本页已打的 seq 标并重算遮蔽
       //（`__refreshSurface` 自带 300ms 尾随 + 读合并，与 dock 的同一发请求共享 memo，
       // 不额外打网络）。广播带了会话维度且不是当前会话时不动 —— 否则会把旧会话的
       // idx 刷到新会话 DOM 上（与 ensureAssign 的同款红线）。
       var offXtab = subscribeXtabChanges(change => {
-        var want = change && change.sessionId
-        if (want && __currentSessionId && bareSessionId(want) !== bareSessionId(__currentSessionId)) return
+        var ids = typeof xtabChangeIds === 'function' ? xtabChangeIds(change) : []
+        if (ids.length > 0 && __currentSessionId && !ids.some(id => id === bareSessionId(__currentSessionId))) return
+        try {
+          if (typeof xtabChangeHasKind === 'function' && xtabChangeHasKind(change, 'session-delete') && typeof dropStagedDraftsForSession === 'function') {
+            for (var deletedId of ids) dropStagedDraftsForSession(deletedId)
+          }
+        } catch {
+          /* noop */
+        }
         onChanged()
         // 0.59.0：记下「这次变更的触发时刻」——__refreshSurface 只复用**这之后**
         // 拉到的全量视图行表（贴条的广播刷新会先落缓存），避免拿旧快照刷 DOM。
@@ -1122,12 +1782,79 @@
       // 卸载时清掉在途定时器：rAF 合并的滚动、300ms 兜底刷新、200ms 扫描防抖。
       // 不清的话旧闭包会在卸载后再跑一次 scan，拿旧 sid 给新会话的 DOM 打标。
       disposers.push(() => {
+        if (rafHandle) {
+          try {
+            if (rafHandle.kind === 'raf') {
+              if (typeof window.cancelAnimationFrame === 'function') window.cancelAnimationFrame(rafHandle.id)
+            } else {
+              clearTimeout(rafHandle.id)
+            }
+          } catch {
+            /* 取消失败时 run 内的 disposed 守卫仍会阻止 scan */
+          }
+          rafHandle = null
+        }
         rafPending = false
         refreshEpoch += 1
         if (refreshTimer) clearTimeout(refreshTimer)
         refreshTimer = null
         if (scan && scan._t) clearTimeout(scan._t)
         if (scan) scan._t = null
+      })
+      disposers.push(() => {
+        if (__refreshSurface === refreshSurface) __refreshSurface = null
+        if (__peekRowsCache === peekRowsCache) __peekRowsCache = null
+      })
+      // 0.80.21：卸载/HMR 时摘除**本模块自建**的 DOM 节点（按钮、pending 撤回、
+      // 就地编辑区）。旧实现只卸监听器，宿主保留同一消息块时旧按钮仍留在 DOM 里，
+      // 其 click 闭包指向已 dispose 的旧模块（旧 __currentSessionId / 旧行缓存）；
+      // 新模块的 ensureBtn 又会复用这些旧节点 → 点击仍走旧闭包（跨会话写错 targets）。
+      // React 槽按钮（data-mops-slot=1）归宿主 React 树所有，不能直接摘。
+      disposers.push(() => {
+        try {
+          // 保留用户已改但未发送的文本（与 rehydrateInlineEdit 切会话同口径）：
+          // HMR/卸载不能静默吞掉正在编辑的内容。
+          if (
+            typeof inlineEdit !== 'undefined' &&
+            inlineEdit &&
+            inlineEdit.ta &&
+            typeof inlineEdit.ta.value === 'string' &&
+            inlineEdit.ta.value !== inlineEdit.original &&
+            typeof stageDraft === 'function'
+          ) {
+            stageDraft(inlineEdit.rawSid, inlineEdit.ta.value)
+          }
+        } catch {
+          /* 草稿回写失败不阻断关闭 */
+        }
+        try {
+          if (typeof closeInlineEdit === 'function') closeInlineEdit('detach')
+        } catch {
+          /* 编辑器已关闭/抽取执行环境无此函数 */
+        }
+        try {
+          const nodes = document.querySelectorAll(
+            '.mopsUserRevert, .mopsUserEdit, .mopsPendingWithdraw, .mopsIeWrap',
+          )
+          for (const node of nodes) {
+            if (node.getAttribute && node.getAttribute('data-mops-slot') === '1') continue
+            try {
+              node.remove()
+            } catch {
+              /* 已移除 */
+            }
+          }
+        } catch {
+          /* 清理失败不阻断卸载 */
+        }
+        try {
+          for (const id of ['dsh-message-ops-user-revert-style', 'dsh-message-ops-inline-edit-style']) {
+            const tag = typeof document.getElementById === 'function' ? document.getElementById(id) : null
+            if (tag && typeof tag.remove === 'function') tag.remove()
+          }
+        } catch {
+          /* 样式清理失败不阻断卸载 */
+        }
       })
       // 样式：与官方 action 按钮同款（28px、ghost），可见性继承宿主动作行
       try {
@@ -1145,13 +1872,18 @@
             //     （宿主 .xzv4MW_actions 已定 height:28px，改小会撑裂行高）。
             //   · 无淡入动画（opencode 源码注释明写 "Hover actions show and hide
             //     at once, without a fade"）—— 显隐完全交给宿主 [data-actions-reveal]。
-            '.mopsUserRevert,.mopsUserEdit{display:inline-flex;align-items:center;justify-content:center;width:28px;height:28px;border:none;border-radius:4px;background:transparent;color:var(--dsw-alias-label-tertiary,#808080);cursor:pointer;padding:0;flex:none}',
-            '.mopsUserRevert svg,.mopsUserEdit svg{width:14px;height:14px;display:block}',
-            '.mopsUserRevert:hover,.mopsUserEdit:hover{background:var(--dsw-alias-interactive-bg-hover,rgba(128,128,128,.12));color:var(--dsw-alias-label-secondary,#6b6b70)}',
-            '.mopsUserRevert:disabled,.mopsUserEdit:disabled{opacity:.4;cursor:default;background:transparent}',
+            '.mopsUserRevert,.mopsUserEdit,.mopsPendingWithdraw{display:inline-flex;align-items:center;justify-content:center;width:28px;height:28px;border:none;border-radius:4px;background:transparent;color:var(--dsw-alias-label-tertiary,#808080);cursor:pointer;padding:0;flex:none}',
+            '.mopsUserRevert svg,.mopsUserEdit svg,.mopsPendingWithdraw svg{width:14px;height:14px;display:block}',
+            '.mopsUserRevert:hover,.mopsUserEdit:hover,.mopsPendingWithdraw:hover{background:var(--dsw-alias-interactive-bg-hover,rgba(128,128,128,.12));color:var(--dsw-alias-label-secondary,#6b6b70)}',
+            '.mopsUserRevert:disabled,.mopsUserEdit:disabled,.mopsPendingWithdraw:disabled{opacity:.4;cursor:default;background:transparent}',
             '.mopsUserEdit[data-mops-running="1"]{opacity:.82}',
             '.mopsUserEdit[data-mops-running="1"]:hover{opacity:1}',
-            '.mopsUserRevert:focus-visible,.mopsUserEdit:focus-visible{outline:2px solid var(--dsw-alias-border-l2,#b8b8b8);outline-offset:1px}',
+            // 0.79.1：focus-visible 必须用高对比前景令牌；border-l2 在浅色只有 10% 黑、
+            // 深色只有 12% 白，焦点环对比度不足 3:1（实测浅 1.2:1 / 深 1.5:1）。
+            '.mopsUserRevert:focus-visible,.mopsUserEdit:focus-visible,.mopsPendingWithdraw:focus-visible{outline:2px solid var(--dsw-alias-brand-primary,var(--dsw-alias-label-primary,#4d6bfe));outline-offset:1px}',
+            // 0.79.0：pending steering 的撤回按钮同样与官方 Copy 分隔，避免误触。
+            '.mopsPendingWithdraw{margin-left:10px;position:relative}',
+            '.mopsPendingWithdraw::before{content:"";position:absolute;left:-9px;top:50%;transform:translateY(-50%);width:1px;height:14px;background:var(--dsw-alias-border-l1,rgba(128,128,128,.28));pointer-events:none}',
             // 0.18.0：用户反馈「点时间图标也会回撤」——根因不是绑定错误，而是
             // 我们的按钮被 appendChild 到宿主 .actions 行末尾，而该行在
             // data-clock="start"（用户消息）时第一个子元素就是**时间文本**：
@@ -1169,4 +1901,5 @@
       } catch {
         /* style 注入失败不影响功能 */
       }
+      return install
     }

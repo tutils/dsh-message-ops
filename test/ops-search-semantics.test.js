@@ -22,12 +22,13 @@
  *     —— 旧实现对 'İ' 之前的命中会整体右移窗口，片段里连命中词都不剩（本文件回归锁）。
  */
 import test from 'node:test'
+import { makeTempDir } from './_tmp.js'
 import assert from 'node:assert/strict'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 
-process.env.DSH_HOME = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-msgops-search-semantics-'))
+process.env.DSH_HOME = makeTempDir('dsh-msgops-search-semantics-')
 
 const { _internals } = await import('../src/index.js')
 const { encodeSessionFile } = await import('../src/session-file.js')
@@ -271,6 +272,18 @@ test('snippet：命中词对齐且 ≤160 字；160 字以外的命中也能给�
   const head = await search('bulk-token', { limit: 1 })
   assert.ok(head.results[0].snippet.includes('bulk-token'))
   assert.ok(head.results[0].snippet.length <= 160)
+})
+
+test('结果保留消息 time（面板搜索时钟列，P2-4）', async () => {
+  const hit = await search('Hello World')
+  assert.equal(hit.results[0].seq, 2)
+  assert.equal(hit.results[0].time, BASE + 2, 'user 结果必须带事件 time')
+  const assistant = await search('NEEDLE-LATE')
+  assert.equal(assistant.results[0].seq, 3)
+  assert.equal(assistant.results[0].time, BASE + 3, 'assistant 结果必须带事件 time')
+  const tool = await search('bash', { role: 'tool' })
+  assert.equal(tool.results[0].seq, 4)
+  assert.equal(tool.results[0].time, BASE + 4, 'tool/call 结果必须带事件 time')
 })
 
 test('snippet 偏移必须映射回原文：小写化改变长度（İ）后仍能标出命中', async () => {

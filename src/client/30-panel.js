@@ -1,4 +1,67 @@
     // ══ 30-panel · 操作面板（列表 / 全文预览 / 回撤 / 删除 / 分叉 / 会话删除） ══
+
+    /**
+     * 0.80.7：复制文本到剪贴板（面板会话 ID chip）。优先 navigator.clipboard，
+     * 权限拒绝/非安全上下文时回退旧式 execCommand('copy')，临时 textarea 无论
+     * 成功失败都在 finally 移除，不残留 DOM 节点。
+     * @param value - 要复制的文本
+     * @returns 成功 resolve；两条路径都失败时 reject
+     */
+    async function copyTextWithFallback(value) {
+      const text = String(value)
+      let clipboardError = null
+      const clip =
+        (typeof window !== 'undefined' && window && window.navigator && window.navigator.clipboard) ||
+        (typeof navigator !== 'undefined' && navigator && navigator.clipboard) ||
+        null
+      if (clip && typeof clip.writeText === 'function') {
+        try {
+          await clip.writeText(text)
+          return
+        } catch (error) {
+          clipboardError = error
+        }
+      }
+      const doc = typeof document !== 'undefined' ? document : null
+      if (!doc || !doc.body || typeof doc.createElement !== 'function') {
+        throw clipboardError || new Error('clipboard unavailable')
+      }
+      const area = doc.createElement('textarea')
+      area.value = text
+      if (typeof area.setAttribute === 'function') area.setAttribute('readonly', '')
+      area.style.position = 'fixed'
+      area.style.top = '0'
+      area.style.left = '-9999px'
+      area.style.opacity = '0'
+      let attached = false
+      try {
+        doc.body.appendChild(area)
+        attached = true
+        if (typeof area.focus === 'function') {
+          try {
+            area.focus()
+          } catch {
+            /* 聚焦失败仍尝试 execCommand */
+          }
+        }
+        if (typeof area.select === 'function') area.select()
+        const copied = typeof doc.execCommand === 'function' && doc.execCommand('copy')
+        if (!copied) throw clipboardError || new Error('copy refused')
+      } finally {
+        if (attached) {
+          try {
+            if (area.parentElement === doc.body) doc.body.removeChild(area)
+            else if (typeof area.remove === 'function') area.remove()
+          } catch {
+            try {
+              doc.body.removeChild(area)
+            } catch {
+              /* 已移除 */
+            }
+          }
+        }
+      }
+    }
     /**
      * 面板 Esc 的分层决策：busy 期间忽略 → 先退确认层 → 再清搜索 → 最后才关面板。
      * 抽成纯函数是为了能真执行断言（原先埋在 onKey 闭包里，零测试）。
@@ -12,6 +75,65 @@
       if (s.confirmAction) return 'cancelAction'
       if (s.query && String(s.query).trim()) return 'clearQuery'
       return 'close'
+    }
+
+    /**
+     * 0.80.17：元素能否作为面板关闭时的焦点归还目标（已卸载 / 失能 / 隐藏的不算）。
+     * 与 merged client 的 `canRestoreFocus` 同口径：移动端触摸点按不会先把焦点
+     * 交给按钮，因此打开入口必须显式传入触发元素，并在这里做可用性校验。
+     * @param {*} el 候选元素
+     * @returns {boolean}
+     */
+    function canRestorePanelFocus(el) {
+      if (!el || el.isConnected === false || el.disabled === true || typeof el.focus !== 'function') return false
+      if (typeof el.tagName === 'string' && el.tagName.toUpperCase() === 'BODY') return false
+      if (el.hidden === true) return false
+      if (
+        typeof el.getClientRects === 'function'
+        && el.getClientRects().length === 0
+        && typeof el.offsetWidth === 'number'
+        && !(el.offsetWidth > 0)
+        && !(el.offsetHeight > 0)
+      ) return false
+      return true
+    }
+
+    /**
+     * 遮蔽归属三分：回滚/删除（revert）、编辑替换（edit）、宿主压缩/重写（host）。
+     * 旧 payload 缺 `ownShadowed` 且 `shadowed=true` 时回退为 revert；只有显式
+     * `ownShadowed:false` 才归 host。
+     * @param {{shadowed?: boolean, editShadowed?: boolean, ownShadowed?: boolean}|null} m
+     * @returns {'edit'|'revert'|'host'|null}
+     */
+    function shadowKindOf(m) {
+      if (!m || m.shadowed !== true) return null
+      if (m.editShadowed === true) return 'edit'
+      if (m.ownShadowed === true || m.ownShadowed === undefined) return 'revert'
+      return 'host'
+    }
+
+    /**
+     * 行徽标的本地化文案。
+     * @param {(key: string) => string} t 字典函数
+     * @param {'edit'|'revert'|'host'|null} kind 归属
+     * @returns {string}
+     */
+    function shadowBadgeText(t, kind) {
+      if (kind === 'edit') return t('panel.editedBadge')
+      if (kind === 'host') return t('panel.hostShadowedBadge')
+      return t('panel.shadowedBadge')
+    }
+
+    /**
+     * 详情 meta 的本地化文案（revert 用详情词 `panel.shadowed`）。
+     * @param {(key: string) => string} t 字典函数
+     * @param {'edit'|'revert'|'host'|null} kind 归属
+     * @returns {string}
+     */
+    function shadowDetailText(t, kind) {
+      if (kind === 'edit') return t('panel.editedBadge')
+      if (kind === 'host') return t('panel.hostShadowedBadge')
+      return t('panel.shadowed')
     }
 
     /**
@@ -119,6 +241,25 @@
       return status === 404 || status === 409 || status === 410
     }
 
+    /**
+     * 校验并归一服务端 stage 摘要（0.80.6）。
+     * 非对象 / 未知 kind / 非安全整数 seq 的响应一律视为「没有 stage」，
+     * 不得渲染待提交横幅、提交按钮或把未知 kind 当成 revert 叠加到行表。
+     * @param {*} stage 服务端 `stage` 字段
+     * @returns {object|null}
+     */
+    const normalizeStaged = stage => {
+      if (!stage || typeof stage !== 'object' || Array.isArray(stage)) return null
+      const kind = stage.kind === 'revert' || stage.kind === 'delete' || stage.kind === 'restore' ? stage.kind : null
+      if (!kind || !Number.isSafeInteger(stage.seq)) return null
+      return {
+        ...stage,
+        kind,
+        seq: stage.seq,
+        upToSeq: Number.isSafeInteger(stage.upToSeq) ? stage.upToSeq : null,
+      }
+    }
+
     function OpsPanel(props) {
       const t = (props && props.t) || __t
       useLocaleRevision()
@@ -137,10 +278,15 @@
       const [detailState, setDetailState] = useState('idle')
       // 0.55.0：这条全文是否来自只读尾窗（会话日志过大）。只加提示，不改变可用性。
       const [detailTailWindow, setDetailTailWindow] = useState(false)
-      // MED-5：detail 是**全文**还是 snippet 回退？只有全文才允许「编辑并重发」。
+      // MED-5：detail 是**全文**还是 snippet 回退？只有全文才允许就地编辑（笔）。
       const [tab, setTab] = useState('messages')
       const [hits, setHits] = useState(null)
       const [searching, setSearching] = useState(false)
+      const [searchError, setSearchError] = useState(null)
+      // 0.80.5：搜索响应 partialReason（如 derive-degraded）专用提示；与消息列表的
+      // partialInfo 分开管理，避免互相覆盖。
+      const [searchPartial, setSearchPartial] = useState(null)
+      const [searchEpoch, setSearchEpoch] = useState(0)
       const [trash, setTrash] = useState([])
       const [trashState, setTrashState] = useState('idle')
       const [trashError, setTrashError] = useState(null)
@@ -170,6 +316,10 @@
       const [viewport, setViewport] = useState(480)
       const listRef = useRef(null)
       const scrollRaf = useRef(null)
+      const scrollRafCancelRef = useRef(null)
+      const panelTimersRef = useRef(new Set())
+      // 0.80.7：同帧多次 scroll 只排一次 rAF，但必须使用最后一次滚动位置。
+      const scrollTopLatestRef = useRef(0)
       const searchRef = useRef(null)
       const panelRef = useRef(null)
       const scrimRef = useRef(null)
@@ -182,6 +332,8 @@
       const detailReq = useRef(0)
       const loadSeqRef = useRef(0)
       const trashSeqRef = useRef(0)
+      const searchSeqRef = useRef(0)
+      const runningRecheckRef = useRef([])
       const openRef = useRef(false)
       const sessionRef = useRef(null)
       /** 外部广播触发的重拉：这次结果要用来纠正选中/详情（本站写操作不纠正）。 */
@@ -189,6 +341,8 @@
       const pickedRef = useRef(null)
       const roleRef = useRef('all')
       const includeShadowedRef = useRef(false)
+      const queryRef = useRef('')
+      const tabRef = useRef('messages')
       /** 外部（其它标签页）删除本面板会话时用的关闭出口（见 xtab 订阅）。 */
       const closeRef = useRef(null)
       openRef.current = open
@@ -196,23 +350,103 @@
       pickedRef.current = picked
       roleRef.current = role
       includeShadowedRef.current = includeShadowed
+      queryRef.current = query
+      tabRef.current = tab
+
+      const clearRunningRechecks = useCallback(() => {
+        for (const timer of runningRecheckRef.current) clearTimeout(timer)
+        runningRecheckRef.current = []
+      }, [])
+      /** 0.80.8：取消已排程的滚动合批帧（rAF 或老宿主 setTimeout 兜底）。 */
+      const cancelScrollFrame = useCallback(() => {
+        const cancel = scrollRafCancelRef.current
+        scrollRafCancelRef.current = null
+        scrollRaf.current = null
+        if (typeof cancel !== 'function') return
+        try {
+          cancel()
+        } catch {
+          /* 取消失败不影响后续状态 */
+        }
+      }, [])
+      /** 0.80.8：面板内短延时定时器登记；关闭/切会话/卸载时统一清理，且关闭后不再执行。 */
+      const schedulePanelTimer = useCallback((fn, ms) => {
+        const id = setTimeout(() => {
+          panelTimersRef.current.delete(id)
+          if (!openRef.current) return
+          fn()
+        }, ms)
+        panelTimersRef.current.add(id)
+        return id
+      }, [])
+      const clearPanelTimers = useCallback(() => {
+        for (const timer of panelTimersRef.current) clearTimeout(timer)
+        panelTimersRef.current.clear()
+      }, [])
+      /** 当前查询的 hits 已失效但不需要立刻重跑（等待随后的 loadMessages 成功再 bump epoch）。 */
+      const markSearchStale = useCallback(() => {
+        if (!queryRef.current.trim() || tabRef.current !== 'messages') return
+        setHits(null)
+        setSearchError(null)
+        setSearchPartial(null)
+        setSearching(true)
+      }, [])
+      /** 数据发生变化：立即清掉当前查询的旧 hits 并重跑当前查询。 */
+      const invalidateSearchHits = useCallback(() => {
+        if (!queryRef.current.trim() || tabRef.current !== 'messages') return
+        setHits(null)
+        setSearchError(null)
+        setSearchPartial(null)
+        setSearching(true)
+        setSearchEpoch(n => n + 1)
+      }, [])
+
+      useEffect(
+        () => () => {
+          clearRunningRechecks()
+          clearPanelTimers()
+          cancelScrollFrame()
+        },
+        [clearRunningRechecks, clearPanelTimers, cancelScrollFrame],
+      )
 
       useEffect(() => {
         ensurePanelStyle()
         const handler = e => {
           const d = e && e.detail ? e.detail : {}
+          // 0.80.17：优先采用入口显式传入的实际触发元素（触摸点按不一定聚焦按钮），
+          // 不可用时才回退 document.activeElement；旧事件无 trigger 保持原行为。
+          const detailTrigger = d.trigger && canRestorePanelFocus(d.trigger) ? d.trigger : null
+          const captureTrigger = () => {
+            if (detailTrigger) {
+              triggerRef.current = detailTrigger
+              return
+            }
+            const active = document.activeElement
+            if (!panelRef.current || !panelRef.current.contains(active)) {
+              triggerRef.current = active && canRestorePanelFocus(active) ? active : null
+            }
+          }
           // 0.54.0：回收站专用入口（shell.overlay 的胶囊）。没有 sessionId ——
           // 最后一个会话被删掉后用户也需要能进回收站把它恢复回来。
           if (d.trashOnly === true) {
             loadSeqRef.current += 1
             trashSeqRef.current += 1
             detailReq.current += 1
+            searchSeqRef.current += 1
+            clearRunningRechecks()
+            clearPanelTimers()
+            cancelScrollFrame()
             setTarget(null)
             setOpen(true)
             setTab('trash')
             setState('idle')
             setMessages([])
+            setPartialInfo(null)
             setHits(null)
+            setSearching(false)
+            setSearchError(null)
+            setSearchPartial(null)
             setPicked(null)
             setDetail('')
             setDetailState('idle')
@@ -221,25 +455,43 @@
             setConfirmDelete(false)
             setConfirmAction(null)
             setPurgeId(null)
+            setStaged(null)
+            setStageSupported(false)
+            setDeferredPurge(null)
+            setForceArm(null)
             setError(null)
             setActionError(null)
             setDone('')
             setAnnounce('')
+            scrollTopLatestRef.current = 0
             setScrollTop(0)
+            captureTrigger()
             return
           }
-          if (!d.sessionId) return
-          const active = document.activeElement
-          if (!panelRef.current || !panelRef.current.contains(active)) triggerRef.current = active
+          if (typeof d.sessionId !== 'string' || d.sessionId === '') return
+          captureTrigger()
+          notePanelSessionSwitch()
           loadSeqRef.current += 1
           trashSeqRef.current += 1
           detailReq.current += 1
-          setTarget({ sessionId: d.sessionId, title: d.title || null, running: d.running === true })
+          searchSeqRef.current += 1
+          clearRunningRechecks()
+          clearPanelTimers()
+          cancelScrollFrame()
+          setTarget({
+            sessionId: d.sessionId,
+            title: typeof d.title === 'string' ? d.title : null,
+            running: d.running === true,
+          })
           setOpen(true)
           setState('loading')
           setLoadError(null)
           setMessages([])
+          setPartialInfo(null)
           setHits(null)
+          setSearching(false)
+          setSearchError(null)
+          setSearchPartial(null)
           setQuery('')
           setRole('all')
           setIncludeShadowed(false)
@@ -255,16 +507,21 @@
           setDeleteError(null)
           setConfirmAction(null)
           setPurgeId(null)
+          setStaged(null)
+          setStageSupported(false)
+          setDeferredPurge(null)
+          setForceArm(null)
           setChildId(null)
           setError(null)
           setActionError(null)
           setDone('')
           setAnnounce('')
+          scrollTopLatestRef.current = 0
           setScrollTop(0)
         }
         window.addEventListener(EVENT, handler)
         return () => window.removeEventListener(EVENT, handler)
-      }, [])
+      }, [clearRunningRechecks, clearPanelTimers, cancelScrollFrame])
 
       // 0.33.3（ui-live P1-2）：面板是独立 slot，拿不到 sessionId；会话切换由 dock
       // 广播。继续开着等于「界面已是 B、面板还对 A 执行 revert/delete」——直接关闭。
@@ -274,25 +531,35 @@
           const cur = sessionRef.current
           if (!next || !cur) return
           if (bareSessionId(next) !== bareSessionId(cur)) {
+            notePanelSessionSwitch()
+            loadSeqRef.current += 1
+            trashSeqRef.current += 1
+            detailReq.current += 1
+            clearRunningRechecks()
+            clearPanelTimers()
+            cancelScrollFrame()
+            searchSeqRef.current += 1
             setOpen(false)
             setTarget(null)
+            setStaged(null)
+            setStageSupported(false)
+            setDeferredPurge(null)
+            setForceArm(null)
+            setHits(null)
+            setSearching(false)
+            setSearchError(null)
+            setSearchPartial(null)
+            setPartialInfo(null)
           }
         }
         window.addEventListener(SESSION_EVENT, onSession)
         return () => window.removeEventListener(SESSION_EVENT, onSession)
-      }, [])
+      }, [clearRunningRechecks, clearPanelTimers, cancelScrollFrame])
 
       const sid = target && target.sessionId
       // PA-1：409 会把 target.running 锁成 true；面板没有轮询 → 用户停掉会话后按钮仍全灰。
       // overlay 槽不保证有 useSessions，故用有限次重查：1s/3s/8s 各拉一次 /messages，
       // loadMessages 会把 running 同步回权威值（停下来了就自动解锁）。
-      const runningRecheckRef = useRef([])
-      useEffect(
-        () => () => {
-          for (const timer of runningRecheckRef.current) clearTimeout(timer)
-        },
-        [],
-      )
 
       const loadMessages = useCallback(
         async quiet => {
@@ -308,10 +575,12 @@
             // 负责「带 since / 增量合并 / 失败或 full:true 降级为一次全量」，
             // 这里拿到的 `rows` 永远是**完整**行表（面板的统计/虚拟滚动/影响面都
             // 按全表算），`data` 仍是服务端响应（running/partial/session 从这里读）。
-            const { data, rows: rawRows } = await loadPanelMessages(requestSid)
-            if (requestId !== loadSeqRef.current) return
+            const loaded = await loadPanelMessages(requestSid)
+            if (requestId !== loadSeqRef.current || !loaded || loaded.stale === true) return
+            const { data, rows: rawRows } = loaded
+            const dataStage = normalizeStaged(data && data.stage)
             // 0.66.2：stage 由服务端下发摘要、客户端本地叠加（不破坏 since 增量）。
-            const rows = applyStageToRows(rawRows, data && data.stage)
+            const rows = applyStageToRows(rawRows, dataStage)
             setMessages(rows)
             // 0.66.0：服务端是否支持 stage（决定走「即时 stage」还是「直接写」）。
             // 0.66.5（F18）：每次加载都**按响应重设**（不只在 true 时置位）——
@@ -323,31 +592,44 @@
             //（`localStageAtRef` 更新），迟到的「没有 stage」响应不得把横幅擦掉 ——
             // 旧实现无条件 `setStaged(null)`，用户会看到行已隐藏、却没有任何可撤销入口。
             const probeAt = Date.now()
+            const dropStaleStage = () =>
+              setStaged(prev => (prev && prev.localAt && prev.localAt > probeAt ? prev : null))
             void fetchStageState(requestSid)
               .then(r => {
                 if (requestId !== loadSeqRef.current) return
-                if (!(r && r.ok)) return
-                if (r.data && r.data.stage) {
+                if (!(r && r.ok)) {
+                  // 0.80.3（P2-3）：探测失败/旧服务端无此端点不得留下旧 stage 横幅；
+                  // 404/405 明确表示服务端没有 stage 能力 → 退回直接写路径。
+                  if (r && (r.status === 404 || r.status === 405)) setStageSupported(false)
+                  dropStaleStage()
+                  return
+                }
+                const serverStage = normalizeStaged(r.data && r.data.stage)
+                if (serverStage) {
                   setStaged(prev => {
                     // 本地更新的 stage 优先（服务端这份是更早的快照）
                     if (prev && prev.localAt && prev.localAt > probeAt) return prev
-                    return { ...r.data.stage, fromServer: true }
+                    return { ...serverStage, fromServer: true, sessionId: requestSid }
                   })
                 } else {
-                  setStaged(prev => {
-                    if (prev && prev.localAt && prev.localAt > probeAt) return prev
-                    return null
-                  })
+                  dropStaleStage()
                 }
               })
-              .catch(() => {})
+              .catch(() => {
+                if (requestId !== loadSeqRef.current) return
+                dropStaleStage()
+              })
             // 多客户端/刷新后同步：服务端 stage 才是权威，本地按它重建横幅。
-            if (data && data.stage) {
-              setStaged({
-                kind: data.stage.kind,
-                seq: data.stage.seq,
-                upToSeq: data.stage.upToSeq,
-                fromServer: true,
+            if (dataStage) {
+              setStaged(prev => {
+                if (prev && prev.localAt && prev.localAt > probeAt) return prev
+                return {
+                  kind: dataStage.kind,
+                  seq: dataStage.seq,
+                  upToSeq: dataStage.upToSeq,
+                  fromServer: true,
+                  sessionId: requestSid,
+                }
               })
             } else {
               setStaged(prev => (prev && prev.fromServer ? null : prev))
@@ -396,25 +678,38 @@
                 ? {
                     ...prev,
                     running: data.running === true,
-                    title: prev.title || (data.session && data.session.title) || null,
-                    expectedTitle: (data.session && data.session.confirmTitle) || prev.expectedTitle || prev.title || prev.sessionId,
+                    title:
+                      prev.title ||
+                      (data.session && typeof data.session.title === 'string' && data.session.title) ||
+                      null,
+                    expectedTitle:
+                      (data.session && typeof data.session.confirmTitle === 'string' && data.session.confirmTitle) ||
+                      prev.expectedTitle ||
+                      prev.title ||
+                      prev.sessionId,
                   }
                 : prev,
             )
             setLoadError(null)
             setError(null)
             setState('ready')
+            // 刷新后当前搜索的 hits 可能已过时：立即失效并重跑（query 为空时 no-op）。
+            invalidateSearchHits()
           } catch (reason) {
             if (requestId !== loadSeqRef.current) return
+            setPartialInfo(null)
             const message = timeoutText(reason, t('panel.loadFail'))
             if (quiet) setError(message)
             else {
               setLoadError(message)
               setState('error')
             }
+            // 0.80.3 审计：外部刷新失败时 markSearchStale 已把 hits 清空并置 loading；
+            // 这里必须重跑当前查询，否则搜索永久停在「搜索中…」。
+            invalidateSearchHits()
           }
         },
-        [sid, t],
+        [sid, t, invalidateSearchHits],
       )
 
       useEffect(() => {
@@ -424,26 +719,35 @@
 
       // 409 之后的有限重查（1s/3s/8s）：loadMessages 会把 running 同步回权威值
       const scheduleRunningRecheck = useCallback(() => {
+        // 0.80.3（P2-8）：重复 409 先清掉上一批未触发的重查，避免定时器累积。
+        clearRunningRechecks()
         for (const ms of [1000, 3000, 8000]) {
           const timer = setTimeout(() => {
+            runningRecheckRef.current = runningRecheckRef.current.filter(x => x !== timer)
             loadMessages(true).catch(() => {})
           }, ms)
           runningRecheckRef.current.push(timer)
         }
-      }, [loadMessages])
+      }, [loadMessages, clearRunningRechecks])
 
       useEffect(() => {
         if (!open || tab !== 'messages') return
         const q = query.trim()
+        const stamp = ++searchSeqRef.current
         if (!q) {
           setHits(null)
           setSearching(false)
+          setSearchError(null)
+          setSearchPartial(null)
           return
         }
+        // 0.80.3（P2-5）：query/role 变化立即清空旧 hits 并标记加载，不等防抖/响应。
+        setHits(null)
         setSearching(true)
+        setSearchError(null)
+        setSearchPartial(null)
         let cancelled = false
         const timer = setTimeout(() => {
-          setError(null)
           const url =
             '/api/message-ops/search?sessionId=' +
             encodeURIComponent(sid) +
@@ -455,23 +759,78 @@
           fetchWithTimeout(url, undefined, __readTimeoutMs)
             .then(readOpsJson)
             .then(r => {
-              if (cancelled) return
+              if (cancelled || stamp !== searchSeqRef.current) return
               if (!r.ok) throw opsError(r.status, r.data)
-              setHits(Array.isArray(r.data.results) ? r.data.results : [])
-              setError(null)
+              setHits(
+                Array.isArray(r.data.results)
+                  ? r.data.results.filter(x => x && typeof x === 'object' && Number.isSafeInteger(x.seq))
+                  : [],
+              )
+              setSearchError(null)
+              setSearchPartial(
+                r.data.partial === true
+                  ? typeof r.data.partialReason === 'string' && r.data.partialReason
+                    ? r.data.partialReason
+                    : 'partial'
+                  : null,
+              )
             })
             .catch(reason => {
-              if (!cancelled) setError(errText(reason, t('panel.searchFail')))
+              if (cancelled || stamp !== searchSeqRef.current) return
+              // 错误态不保留旧结果：清空 hits 再报错。
+              setHits(null)
+              setSearchError(errText(reason, t('panel.searchFail')))
+              setSearchPartial(null)
             })
             .finally(() => {
-              if (!cancelled) setSearching(false)
+              if (!cancelled && stamp === searchSeqRef.current) setSearching(false)
             })
         }, 200)
         return () => {
           cancelled = true
           clearTimeout(timer)
         }
-      }, [open, tab, sid, query, role, t])
+      }, [open, tab, sid, query, role, t, searchEpoch])
+
+      // 0.80.3（P2-5）：本页写操作/其它组件写盘广播 CHANGED → 当前搜索立即失效并重跑。
+      const closeForDeletedSession = useCallback(
+        e => {
+          const d = e && e.detail
+          const cur = sessionRef.current
+          if (!d || d.kind !== 'session-delete' || !cur) return
+          const ids = []
+          if (typeof d.sessionId === 'string' && d.sessionId) ids.push(d.sessionId)
+          if (Array.isArray(d.sessionIds)) {
+            for (const raw of d.sessionIds) if (typeof raw === 'string' && raw) ids.push(raw)
+          }
+          const bareCur = bareSessionId(cur)
+          if (ids.length > 0 && !ids.some(id => bareSessionId(id) === bareCur)) return
+          loadSeqRef.current += 1
+          trashSeqRef.current += 1
+          detailReq.current += 1
+          searchSeqRef.current += 1
+          clearRunningRechecks()
+          clearPanelTimers()
+          cancelScrollFrame()
+          setOpen(false)
+          setTarget(null)
+          setPicked(null)
+          setDetail('')
+          setDetailState('idle')
+          setPartialInfo(null)
+          setMessages([])
+        },
+        [clearRunningRechecks, clearPanelTimers, cancelScrollFrame],
+      )
+      useEffect(() => {
+        if (!open) return undefined
+        const onChanged = e => {
+          closeForDeletedSession(e)
+          invalidateSearchHits()
+        }
+        window.addEventListener(CHANGED_EVENT, onChanged)
+        return () => window.removeEventListener(CHANGED_EVENT, onChanged)
+      }, [open, invalidateSearchHits, closeForDeletedSession])
 
       const loadTrash = useCallback(async () => {
         const requestId = ++trashSeqRef.current
@@ -483,7 +842,7 @@
           const r = await readOpsJson(await fetchWithTimeout('/api/message-ops/session/trash', undefined, __readTimeoutMs))
           if (requestId !== trashSeqRef.current) return
           if (!r.ok) throw opsError(r.status, r.data)
-          setTrash(Array.isArray(r.data.entries) ? r.data.entries : [])
+          setTrash(normalizeTrashEntries(r.data.entries))
           setTrashError(null)
           setTrashState('ready')
         } catch (reason) {
@@ -509,40 +868,56 @@
       useEffect(() => {
         if (open !== true) return undefined
         return subscribeXtabChanges(change => {
-          const want = change && change.sessionId
           const cur = sessionRef.current
           // 广播带了会话维度且不是本面板的会话 → 与已打开的面板无关，不白刷。
-          if (want && cur && bareSessionId(want) !== bareSessionId(cur)) return
+          const ids = typeof xtabChangeIds === 'function' ? xtabChangeIds(change) : []
+          if (cur && ids.length > 0 && !ids.some(id => id === bareSessionId(cur))) return
           // 其它标签页删除了本面板正在看的会话：宿主会关掉那个会话视图，但面板是
           // 独立 overlay，不会跟着关 —— 旧实现留下一个仍列出已删除会话旧行、按钮
           // 指向已不存在 seq 的浮层（它的 scrim 还会挡住回收站胶囊）。与本站删除
-          // 自己时的收尾同口径：关面板。
-          if (change && change.kind === 'session-delete' && cur) {
+          // 自己时的收尾同口径：关面板。多 id/无 id 广播由 xtabChangeIds 判定。
+          if (change && xtabChangeHasKind(change, 'session-delete') && cur) {
             if (closeRef.current) closeRef.current()
             return
           }
           if (tab === 'trash') loadTrash()
           else if (cur) {
+            // 刷新数据期间旧 hits 已可能过时：先清掉并显示加载态，loadMessages
+            // 成功后会 bump searchEpoch 重跑当前查询。
+            markSearchStale()
             reconcileRef.current = true
             loadMessages(true).catch(() => {})
           }
         })
-      }, [open, tab, loadMessages, loadTrash])
+      }, [open, tab, loadMessages, loadTrash, markSearchStale])
 
       const close = useCallback(() => {
         if (busy) return
         loadSeqRef.current += 1
         trashSeqRef.current += 1
         detailReq.current += 1
+        searchSeqRef.current += 1
+        clearRunningRechecks()
+        clearPanelTimers()
+        cancelScrollFrame()
         setOpen(false)
         setTarget(null)
         setPicked(null)
         setConfirmDelete(false)
         setConfirmAction(null)
+        setStaged(null)
+        setStageSupported(false)
+        setDeferredPurge(null)
+        setForceArm(null)
+        setHits(null)
+        setSearching(false)
+        setSearchError(null)
+        setSearchPartial(null)
+        setPartialInfo(null)
         setDeleteError(null)
         setLoadError(null)
         setTrashError(null)
-      }, [busy])
+      }, [busy, clearRunningRechecks, clearPanelTimers, cancelScrollFrame])
       closeRef.current = close
 
       const closeConfirm = useCallback(() => {
@@ -550,23 +925,23 @@
         setConfirmDelete(false)
         setConfirmTitle('')
         setDeleteError(null)
-        setTimeout(() => {
+        schedulePanelTimer(() => {
           const el = deleteBtnRef.current
           if (el && !el.disabled) el.focus()
           else if (panelRef.current) panelRef.current.focus()
         }, 0)
-      }, [busy])
+      }, [busy, schedulePanelTimer])
 
       const cancelAction = useCallback(() => {
         if (busy) return
         const mode = confirmAction
         setConfirmAction(null)
-        setTimeout(() => {
+        schedulePanelTimer(() => {
           const targetRef = mode === 'revert' ? revertBtnRef.current : deleteOneBtnRef.current
           if (targetRef && !targetRef.disabled) targetRef.focus()
           else if (panelRef.current) panelRef.current.focus()
         }, 0)
-      }, [busy, confirmAction])
+      }, [busy, confirmAction, schedulePanelTimer])
 
       useEffect(() => {
         if (!open) return undefined
@@ -679,14 +1054,21 @@
           if (openRef.current) return
           const trigger = triggerRef.current
           triggerRef.current = null
-          if (trigger && typeof trigger.focus === 'function') {
-            setTimeout(() => {
+          // 0.80.17：触发元素在面板打开期间被卸载/隐藏/失能时不再强塞焦点
+          // （例如删除最后一个回收站条目后胶囊消失），避免移动端误弹 composer 键盘。
+          if (trigger && canRestorePanelFocus(trigger)) {
+            // 0.80.10：回焦定时器纳入 panelTimersRef —— 面板卸载或立即重开时
+            // clearPanelTimers() 能取消它，避免旧面板在卸载后延迟抢走焦点。
+            const id = setTimeout(() => {
+              panelTimersRef.current.delete(id)
+              if (!canRestorePanelFocus(trigger)) return
               try {
                 trigger.focus()
               } catch {
                 /* detached trigger */
               }
             }, 0)
+            panelTimersRef.current.add(id)
           }
         }
       }, [open, sid])
@@ -791,12 +1173,13 @@
       //     记录时标签直接滚出屏幕）。
       const turnInfo = useMemo(() => {
         const numberOf = new Map() // turnStartSeq -> 1-based 轮号（时间顺序）
-        const ordered = rows.slice().sort((a, b) => a.seq - b.seq)
         let currentKey = null
         let n = 0
         const keyOf = m => (m.turnStartSeq === undefined || m.turnStartSeq === null ? 'x' + m.seq : String(m.turnStartSeq))
-        for (const m of ordered) {
-          const key = keyOf(m)
+        // 0.80.9：rows 已按 seq 降序（显示顺序），倒序遍历即时间顺序 —— 省掉
+        // rows.slice().sort() 的整表拷贝与 O(n log n) 排序。
+        for (let i = rows.length - 1; i >= 0; i--) {
+          const key = keyOf(rows[i])
           if (key !== currentKey) {
             currentKey = key
             n += 1
@@ -836,6 +1219,7 @@
         else if (top + PANEL_ROW_H > next + view) next = top + PANEL_ROW_H - view
         if (next !== el.scrollTop) {
           el.scrollTop = next
+          scrollTopLatestRef.current = next
           setScrollTop(next)
         }
       }
@@ -876,10 +1260,22 @@
         if (!el) return undefined
         const measure = () => setViewport(el.clientHeight || 480)
         measure()
-        if (typeof ResizeObserver === 'undefined') return undefined
-        const ro = new ResizeObserver(measure)
-        ro.observe(el)
-        return () => ro.disconnect()
+        if (typeof ResizeObserver !== 'function') return undefined
+        let ro = null
+        try {
+          ro = new ResizeObserver(measure)
+          ro.observe(el)
+        } catch {
+          // 观察器构造/观察失败只影响自动测量，面板仍按初始 viewport 渲染。
+          return undefined
+        }
+        return () => {
+          try {
+            ro.disconnect()
+          } catch {
+            /* 已断开 */
+          }
+        }
       }, [open, tab, rows.length])
 
       useEffect(() => {
@@ -889,6 +1285,7 @@
         const max = Math.max(0, rows.length * PANEL_ROW_H - (el.clientHeight || viewport))
         if (el.scrollTop > max) {
           el.scrollTop = max
+          scrollTopLatestRef.current = max
           setScrollTop(max)
         }
       }, [open, tab, rows.length, viewport])
@@ -984,11 +1381,11 @@
               setChildId(null)
               if (!sr.ok) throw opsError(sr.status, sr.data)
               const count = messages.filter(m => m && m.role !== 'system' && !m.shadowed && (mode === 'delete' ? m.seq === picked.seq : m.seq >= picked.seq)).length
-              setMessages(prev =>
-                prev.map(m =>
-                  (mode === 'delete' ? m.seq === picked.seq : m.seq >= picked.seq) ? { ...m, shadowed: true, visible: false, staged: true } : m,
-                ),
-              )
+              // 0.80.2：走共享叠加函数，命中行带 own 归属并保留叠加前字段供撤销还原。
+              setMessages(prev => applyStageToRows(prev, { kind: mode, seq: picked.seq }))
+              // 读缓存同步 stage 摘要：注入器 fetchRows/__refreshSurface 的缓存命中
+              // 分支必须立即看到这次 stage，否则 staged 行会被放出来/注入可用按钮。
+              setPanelMessagesStage(actionSid, { kind: mode, seq: picked.seq, upToSeq: null })
               setStaged({
                 kind: mode,
                 seq: picked.seq,
@@ -996,6 +1393,7 @@
                 count: String(count),
                 fromServer: false,
                 localAt: Date.now(),
+                sessionId: actionSid,
                 // 0.68.2：同一次「回滚 → 提交」共用一个 opId；提交重试时服务端返回首次结果。
                 opId: newOpId(),
               })
@@ -1030,9 +1428,10 @@
             const exact = Array.isArray(r.data && r.data.shadowedSeqs) ? r.data.shadowedSeqs : null
             if (mode === 'revert') {
               setMessages(prev =>
-                prev.map(m =>
-                  (exact ? exact.includes(m.seq) : m.seq >= picked.seq) ? { ...m, shadowed: true, visible: false } : m,
-                ),
+                prev.map(m => {
+                  const hit = exact ? exact.includes(m.seq) : m.seq >= picked.seq
+                  return hit ? { ...m, shadowed: true, visible: false, ownShadowed: true, editShadowed: false } : m
+                }),
               )
               if (picked.role === 'user') {
                 try {
@@ -1044,9 +1443,10 @@
             } else {
               // 单条遮蔽同样以服务端集合为准（正常就是 [picked.seq]）。
               setMessages(prev =>
-                prev.map(m =>
-                  (exact ? exact.includes(m.seq) : m.seq === picked.seq) ? { ...m, shadowed: true, visible: false } : m,
-                ),
+                prev.map(m => {
+                  const hit = exact ? exact.includes(m.seq) : m.seq === picked.seq
+                  return hit ? { ...m, shadowed: true, visible: false, ownShadowed: true, editShadowed: false } : m
+                }),
               )
             }
             const msg = t(mode === 'revert' ? 'panel.revertDone' : 'panel.deleteDone')
@@ -1055,7 +1455,7 @@
             // 0.48.3：面板是**打开的浮层**（自有焦点陷阱 + 键盘导航），写成功后
             // 焦点留在列表，不抢给 composer —— 否则 Tab/Esc 会跳出面板、
             // 用户还在确认目标时被踢到输入框。行内按钮路径（无浮层）才回填焦点。
-            setTimeout(() => {
+            schedulePanelTimer(() => {
               if (listRef.current) listRef.current.focus()
             }, 0)
             notifyDone(msg)
@@ -1070,7 +1470,7 @@
             if (exact && exact.length > 0) {
               setMessages(prev => prev.slice())
             } else {
-              setTimeout(() => {
+              schedulePanelTimer(() => {
                 loadMessages(true).catch(() => {})
               }, 650)
             }
@@ -1082,13 +1482,17 @@
             setBusy('')
           }
         },
-        [target, picked, busy, t, loadMessages],
+        [target, picked, busy, t, loadMessages, schedulePanelTimer],
       )
 
       // 0.66.0：提交 / 撤销待提交动作（提交才真正写日志；撤销是免费的 redo）。
       const commitStaged = useCallback(async () => {
         if (!target || !staged || busy) return
         const actionSid = target.sessionId
+        if (!staged.sessionId || bareSessionId(staged.sessionId) !== bareSessionId(actionSid)) {
+          setStaged(null)
+          return
+        }
         setBusy('stage-commit')
         setActionError(null)
         try {
@@ -1113,9 +1517,22 @@
             return
           }
           const exact = Array.isArray(r.data && r.data.shadowedSeqs) ? r.data.shadowedSeqs : null
-          setMessages(prev =>
-            prev.map(m => (exact ? (exact.includes(m.seq) ? { ...m, shadowed: true, visible: false, staged: false } : m) : { ...m, staged: false })),
-          )
+          const commitKind = staged.kind
+          const commitSeq = staged.seq
+          setMessages(prev => {
+            const base = applyStageToRows(prev, null)
+            const hit = m => {
+              if (!m || !Number.isSafeInteger(m.seq)) return false
+              if (exact) return exact.includes(m.seq)
+              if (commitKind === 'delete') return m.seq === commitSeq
+              if (commitKind === 'revert') return m.seq >= commitSeq
+              return false
+            }
+            return base.map(m =>
+              hit(m) ? { ...m, shadowed: true, visible: false, ownShadowed: true, editShadowed: false } : m,
+            )
+          })
+          setPanelMessagesStage(actionSid, null)
 
           setStaged(null)
           const msg = t('panel.stageCommitted')
@@ -1133,6 +1550,10 @@
       const cancelStaged = useCallback(async () => {
         if (!target || !staged || busy) return
         const actionSid = target.sessionId
+        if (!staged.sessionId || bareSessionId(staged.sessionId) !== bareSessionId(actionSid)) {
+          setStaged(null)
+          return
+        }
         setBusy('stage-cancel')
         setActionError(null)
         try {
@@ -1140,6 +1561,9 @@
           if (sessionRef.current !== actionSid) return
           if (!r.ok) throw opsError(r.status, r.data)
           setStaged(null)
+          setPanelMessagesStage(actionSid, null)
+          // 本地先按 stage 撤销还原行（不依赖重拉是否成功；重拉仍负责对齐权威状态）。
+          setMessages(prev => applyStageToRows(prev, null))
           // 0.66.4（F13）：`cancelled:false` = 已经没有 stage 了（可能已提交/已被撤销），
           // 不能对用户说「日志未改动」。
           setDone(r.data && r.data.cancelled === false ? t('panel.stageGone') : t('panel.stageCanceled'))
@@ -1334,51 +1758,92 @@
         for (const m of messages) {
           if (!m || m.role === 'system') continue
           total += 1
-          if (m.shadowed) shadowed += 1
-          else if (m.visible) visible += 1
+          // 0.80.1：「已回滚」只数回滚/删除遮蔽；编辑替换与宿主压缩既不计可见也不计已回滚。
+          const kind = shadowKindOf(m)
+          if (kind === 'revert') shadowed += 1
+          else if (kind === null && m.visible) visible += 1
         }
         return [visible, shadowed, total]
       }, [messages])
 
       // 待提交动作影响多少行：从**本地行表**算（服务端只给摘要，不给计数；
       // 增量响应里的计数也只是「本次返回的行」，不可用）。
+      // 0.80.3（P2-3）：staged 必须属于当前 target 的会话；不一致时既不显示也不可操作。
+      const stagedLive = !!(
+        staged &&
+        target &&
+        staged.sessionId &&
+        bareSessionId(staged.sessionId) === bareSessionId(target.sessionId)
+      )
       const stagedCount = useMemo(() => {
-        if (!staged) return 0
+        if (!staged || !stagedLive) return 0
         // 0.66.5（F14）：restore 是「追加内容」，不改任何既有行的可见性 —— 不能
         // 沿用 revert/delete 的命中规则，否则横幅会说「已回撤 N 条」而界面一条没动。
         if (staged.kind === 'restore') return 0
+        const recorded = Number(staged.count)
+        if (Number.isSafeInteger(recorded) && recorded > 0) return recorded
         let n = 0
         for (const m of messages) {
           if (!m || m.role === 'system' || !Number.isSafeInteger(m.seq)) continue
           const hit = staged.kind === 'delete' ? m.seq === staged.seq : m.seq >= staged.seq
-          if (hit && !m.shadowed) n += 1
+          if (!hit) continue
+          // 0.80.2：applyStageToRows 叠加后命中行已是 shadowed=true，不能再按
+          // `!m.shadowed` 计数（会恒为 0，横幅退化成无条数的裸文案）。
+          if (m.staged === true) {
+            if (m.stagedWasShadowed !== true) n += 1
+          } else if (!m.shadowed) {
+            n += 1
+          }
         }
         return n
-      }, [staged, messages])
+      }, [staged, stagedLive, messages])
+
+      // 0.80.9：选中行推导进 useMemo —— 滚动 setScrollTop 每帧重渲染时不再做
+      // O(n) 的 find/filter/reduce（有选中行时 3000 行每帧约 2 次全表扫描）。
+      const pickedDerived = useMemo(() => {
+        if (!open || !picked) return { live: null, impact: [], count: 0, visibleCount: 0, end: 0 }
+        const live = messages.find(m => m && m.seq === picked.seq) || picked
+        const impact = []
+        let visibleCount = 0
+        let end = Number.isFinite(live.seq) ? live.seq : 0
+        for (const m of messages) {
+          if (!m || m.role === 'system' || m.shadowed || !(m.seq >= live.seq)) continue
+          impact.push(m)
+          if (m.visible) visibleCount += 1
+          if (m.seq > end) end = m.seq
+        }
+        return { live, impact, count: impact.length, visibleCount, end }
+      }, [open, messages, picked])
 
       if (!open) return null
 
       // 0.54.0：回收站专用入口下 target 为 null，所有渲染期 `target.*` 取值统一走它。
       const targetRunning = !!(target && target.running === true)
-      const pickedLive = picked ? messages.find(m => m.seq === picked.seq) || picked : null
+      const pickedLive = pickedDerived.live
       // 0.52.0：尾窗只读模式下所有写动作禁用（服务端会 413）。
-      const canAct = !busy && !targetRunning && !partialInfo && pickedLive && !pickedLive.shadowed
+      const canAct = !busy && !targetRunning && !partialInfo && pickedLive && !pickedLive.shadowed && pickedLive.editShadowed !== true
       // 0.20.0（bug-hunt H-1 / M-3）：AI 消息回滚已在 0.19.0 从动作区下线
       // （用户明确要求「回撤是用户消息那边的用处」）。面板不能留一个
       // 「能回滚 AI 消息却静默不回填」的旁路，故回滚按钮同样限定为用户消息。
       // 删除按钮仍用 canAct —— 删单条 AI 消息是合理能力，不受此限。
       const canRevert = canAct && pickedLive && pickedLive.role === 'user'
-      const revertImpact = pickedLive ? messages.filter(m => m.role !== 'system' && !m.shadowed && m.seq >= pickedLive.seq) : []
-      const revertCount = revertImpact.length
-      const revertVisibleCount = revertImpact.filter(m => m.visible).length
-      const revertEnd = revertImpact.reduce((max, m) => Math.max(max, m.seq), pickedLive ? pickedLive.seq : 0)
+      const revertImpact = pickedDerived.impact
+      const revertCount = pickedDerived.count
+      const revertVisibleCount = pickedDerived.visibleCount
+      const revertEnd = pickedDerived.end
       const expectedDeleteTitle = (target && target.expectedTitle) || ''
       // 0.12.0：分叉/编辑只对**用户消息**成立（与 opencode 一致：fork 的语义是
       // 「这句话说错了，拿回去重说」，AI 消息没有可回填的原文）。
       const pickedIsUser = !!pickedLive && pickedLive.role === 'user'
       // 0.54.0：只读尾窗下分叉也要禁用 —— 分叉要按 seq 建子会话，尾窗外的坐标不可信。
       const canFork =
-        !busy && !targetRunning && !partialInfo && pickedIsUser && !pickedLive.shadowed && pickedLive.seq > 0
+        !busy &&
+        !targetRunning &&
+        !partialInfo &&
+        pickedIsUser &&
+        !pickedLive.shadowed &&
+        pickedLive.editShadowed !== true &&
+        pickedLive.seq > 0
       // MED-5：只有**真拉到全文**才允许编辑。detail 在 /text 失败时会退化成
       // snippet，而 snippet 被服务端硬截断到 160 字（session-file.js:331）——
       // 拿它冒充原文会让用户改完发出时静默丢掉后半段。
@@ -1470,14 +1935,12 @@
                           type: 'button',
                           className: 'mopsPanelIdChip',
                           title: t('panel.copySessionId') + ' · ' + target.sessionId,
-                          onClick: () => {
+                          onClick: async () => {
                             try {
-                              if (navigator && navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
-                                navigator.clipboard.writeText(target.sessionId)
-                                notifyDone(t('panel.copySessionIdDone'))
-                              }
+                              await copyTextWithFallback(target.sessionId)
+                              notifyDone(t('panel.copySessionIdDone'))
                             } catch {
-                              /* 剪贴板不可用：title 里仍能看到完整 id */
+                              notifyDone(t('panel.copySessionIdFail'), 'error')
                             }
                           },
                         },
@@ -1596,10 +2059,10 @@
             targetRunning && tab === 'messages' && !confirmAction
               ? React.createElement('div', { className: 'mopsBanner warn' }, t('panel.running'))
               : null,
-            (actionError || error) && !confirmAction
-              ? React.createElement('div', { className: 'mopsBanner err', role: 'alert' }, actionError || error)
+            (actionError || error || searchError) && !confirmAction
+              ? React.createElement('div', { className: 'mopsBanner err', role: 'alert' }, actionError || error || searchError)
               : null,
-            staged && !confirmAction
+            stagedLive && !confirmAction
               ? React.createElement(
                   'div',
                   { className: 'mopsBanner warn', role: 'status' },
@@ -1711,8 +2174,15 @@
                         if (first) pick(first)
                       },
                       onChange: e => {
-                        setQuery(e.target.value)
+                        const nextQuery = e.target.value
+                        setQuery(nextQuery)
+                        // 0.80.3（P2-5）：立即清掉旧 hits 并标记加载，不等防抖/响应。
+                        setHits(null)
+                        setSearchError(null)
+                        setSearchPartial(null)
+                        setSearching(nextQuery.trim().length > 0)
                         clearPick()
+                        scrollTopLatestRef.current = 0
                         setScrollTop(0)
                         if (listRef.current) listRef.current.scrollTop = 0
                       },
@@ -1730,7 +2200,12 @@
                           className: 'mopsChip' + (role === key ? ' on' : ''),
                           onClick: () => {
                             setRole(key)
+                            setHits(null)
+                            setSearchError(null)
+                            setSearchPartial(null)
+                            setSearching(query.trim().length > 0)
                             clearPick()
+                            scrollTopLatestRef.current = 0
                             setScrollTop(0)
                             if (listRef.current) listRef.current.scrollTop = 0
                           },
@@ -1747,6 +2222,7 @@
                         onChange: e => {
                           setIncludeShadowed(e.target.checked)
                           clearPick()
+                          scrollTopLatestRef.current = 0
                           setScrollTop(0)
                           if (listRef.current) listRef.current.scrollTop = 0
                         },
@@ -1768,6 +2244,13 @@
                           : t('panel.partialUnknown'),
                       )
                     : null,
+                  searchPartial === 'derive-degraded'
+                    ? React.createElement(
+                        'div',
+                        { className: 'mopsPartial', role: 'status', 'aria-live': 'polite' },
+                        t('panel.searchDegraded'),
+                      )
+                    : null,
                   React.createElement(
                     'div',
                     {
@@ -1781,14 +2264,30 @@
                       onKeyDown: handleListKeyDown,
                       onScroll: e => {
                         // 0.33.4：滚动按帧合批，避免每个 scroll 事件都重渲染。
-                        const top = e.currentTarget.scrollTop
+                        // 0.80.7：位置不能捕获首个事件 —— 同帧后续 scroll 必须更新最新值，
+                        // rAF 回调只读最新位置（快速滚动/滚动条跳转不再落后一帧）。
+                        // 0.80.8：排程句柄可取消；关闭/切会话/卸载时清掉，避免迟到帧写状态。
+                        scrollTopLatestRef.current = e.currentTarget.scrollTop
                         if (scrollRaf.current != null) return
-                        const raf =
-                          typeof requestAnimationFrame === 'function' ? requestAnimationFrame : cb => setTimeout(cb, 16)
-                        scrollRaf.current = raf(() => {
+                        const token = {}
+                        const flush = () => {
+                          if (scrollRaf.current !== token) return
                           scrollRaf.current = null
-                          setScrollTop(top)
-                        })
+                          scrollRafCancelRef.current = null
+                          if (!openRef.current) return
+                          setScrollTop(scrollTopLatestRef.current)
+                        }
+                        if (typeof requestAnimationFrame === 'function') {
+                          const id = requestAnimationFrame(flush)
+                          scrollRaf.current = token
+                          scrollRafCancelRef.current = () => {
+                            if (typeof cancelAnimationFrame === 'function') cancelAnimationFrame(id)
+                          }
+                        } else {
+                          const id = setTimeout(flush, 16)
+                          scrollRaf.current = token
+                          scrollRafCancelRef.current = () => clearTimeout(id)
+                        }
                       },
                     },
                     state === 'loading' || state === 'idle'
@@ -1805,7 +2304,7 @@
                                 className: 'mopsAction',
                                 onClick: () => {
                                   loadMessages(false)
-                                  setTimeout(() => {
+                                  schedulePanelTimer(() => {
                                     if (searchRef.current) searchRef.current.focus()
                                   }, 0)
                                 },
@@ -1863,14 +2362,6 @@
                                     // 副本原件 seq）走 aria-describedby，指向行内 display:none 的
                                     // 说明节点：accname 允许引用隐藏节点，而它不会进入可见文本。
                                     'aria-describedby': 'mops-row-desc-' + m.seq,
-                                    title:
-                                      '#' +
-                                      m.seq +
-                                      ' ' +
-                                      (m.role || '') +
-                                      ' · ' +
-                                      (m.snippet || '') +
-                                      (m.replayed === true ? ' · ' + replayCopyText(t, m.replayedFrom) : ''),
                                   },
                                   React.createElement(
                                     'span',
@@ -1894,8 +2385,12 @@
                                     { className: 'mopsSnippet' },
                                     // 徽标内联在片段前：行高不变；不可聚焦（span、无 tabIndex），
                                     // 装饰性 —— 读屏由行 aria-label 统一说明，避免重复播报。
-                                    m.shadowed === true
-                                      ? React.createElement('span', { className: 'mopsRowBadge', 'aria-hidden': 'true' }, t('panel.shadowedBadge'))
+                                    shadowKindOf(m)
+                                      ? React.createElement(
+                                          'span',
+                                          { className: 'mopsRowBadge', 'aria-hidden': 'true' },
+                                          shadowBadgeText(t, shadowKindOf(m)),
+                                        )
                                       : null,
                                     m.replayed === true
                                       ? React.createElement(
@@ -1938,7 +2433,9 @@
                             { className: 'mopsDetailMeta' },
                             React.createElement('span', null, '#' + pickedLive.seq),
                             React.createElement('span', null, pickedLive.role || ''),
-                            pickedLive.shadowed ? React.createElement('span', null, t('panel.shadowed')) : null,
+                            shadowKindOf(pickedLive)
+                              ? React.createElement('span', null, shadowDetailText(t, shadowKindOf(pickedLive)))
+                              : null,
                             // 0.50.0：详情区整句说明它是恢复重放出的副本，原件在哪个 seq。
                             pickedLive.replayed === true
                               ? React.createElement(
@@ -2123,7 +2620,7 @@
                               className: 'mopsAction',
                               onClick: () => {
                                 loadTrash()
-                                setTimeout(() => {
+                                schedulePanelTimer(() => {
                                   if (panelRef.current) panelRef.current.focus()
                                 }, 0)
                               },
@@ -2221,7 +2718,7 @@
       )
     }
 
-    // --- 0.26.0 / 0.28.0 · 「编辑并回撤重发」的编排层 -----------------------------
+    // --- 0.28.0 / 0.80.0 · 「编辑并重新发送」的编排层（独立编辑线）------------------
     //
     // 语义（用户原话：干净的定制编辑框，就在那条消息旁边展开，然后发送）：
     //
@@ -2229,11 +2726,11 @@
     //            （气泡下、动作行上）展开编辑区。零写操作。
     //   取消 / Esc → 关闭编辑区并把焦点还给铅笔。零 fetch、零写盘、零 openSession。
     //   （0.28.0 起没有贴边浮层、也没有 click-outside：编辑区是行内元素。）
-    //   点「撤销并发送」这一刻才写，顺序严格如下：
-    //     ① POST /api/message-ops/revert { sessionId, seq }
-    //          失败（含 409 运行中）→ 保留浮层与用户已改的文本，报错，**零副作用**
-    //     ② markRowsShadowedFrom(seq)  —— 与其它回滚入口共用同一个防 409 护栏
-    //     ③ emitChanged + openSession  —— 视图重建（遮蔽才立即可见）
+    //   点「保存并发送」这一刻才写，顺序严格如下：
+    //     ① POST /api/message-ops/edit { sessionId, seq }（独立 edit marker，不是回撤）
+    //          失败（含 409 运行中）→ 保留编辑区与用户已改的文本，报错，**零副作用**
+    //     ② markRowsShadowedFrom(seq, shadowedSeqs) —— 本地防 409 护栏（精确集优先）
+    //     ③ emitChanged + openSession  —— 视图重建（替换才立即可见）
     //     ④ sessions.using(...).prompt([{ type: 'text', text }], 'queue')
     //          —— 官方发送面。失败按 error.code/message 上抛，**不再**假成功
     //

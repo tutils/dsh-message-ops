@@ -6,7 +6,7 @@
  * 铅笔点开的是 `visibility:hidden`、坐标 (0,0) 的不可见面板（真机复现）。
  *
  * 新契约：编辑器直接挂进这条消息自己的行（气泡下、动作行上），不计算任何坐标；
- * 保存 = 回撤 + 官方 prompt（仍由 `sendEditAndRevert` 单一编排）。
+ * 保存 = 独立编辑写入 + 官方 prompt（仍由 `sendEditAndResend` 单一编排）。
  *
  * 本文件既跑编辑器真 DOM 行为（test/_dom.js），也保留官方发送面（promptEditedText）
  * 的既有真执行契约 —— 后者与编辑器解耦，换 UI 不该丢这些锁。
@@ -104,17 +104,17 @@ test('B1 Enter 只提交一次：send 收到裸 sid / rawSid / seq / 改后文�
   ta.dispatch('keydown', { key: 'Enter' })
   await tick()
   assert.equal(h.calls.send.length, 1)
-  // 0.32.2：编排层通过 deps.fetch 注入 15s 超时（sendEditAndRevert 不许依赖
+  // 0.32.2：编排层通过 deps.fetch 注入 15s 超时（sendEditAndResend 不许依赖
   // 模块级 helper），因此 payload 多一个 deps 字段；字段值本身不变。
   const payload = h.calls.send[0]
   assert.equal(payload.sessionId, '95fa')
   assert.equal(payload.rawSessionId, 'session-95fa')
   assert.equal(payload.seq, 12)
   assert.equal(payload.text, '改后的第二条')
-  assert.equal(typeof payload.deps.fetch, 'function', '回撤步必须带超时 fetch')
+  assert.equal(typeof payload.deps.fetch, 'function', '编辑写入步必须带超时 fetch')
 })
 
-test('B2 成功后关闭编辑器（视图会被回撤重建，不留孤儿节点）', async () => {
+test('B2 成功后关闭编辑器（视图会被编辑替换重建，不留孤儿节点）', async () => {
   const h = openEditor()
   const wrap = h.wrap()
   textareaOf(wrap).dispatch('keydown', { key: 'Enter' })
@@ -162,29 +162,35 @@ test('C1 Esc 关闭且零副作用（不 send、不写草稿）', async () => {
   assert.equal(h.focusCount(), 1, 'Esc 关闭后焦点必须回到铅笔按钮（不能掉到 body）')
 })
 
-test('C2 回撤失败：编辑器与文本都保留，并显示失败原因', async () => {
-  const h = openEditor({ sendResult: { ok: false, stage: 'revert', reason: 'boom', status: 500 } })
+test('C2 编辑写入失败：编辑器与文本都保留，并显示失败原因', async () => {
+  const h = openEditor({ sendResult: { ok: false, stage: 'edit', reason: 'boom', status: 500 } })
   const ta = textareaOf(h.wrap())
   ta.value = '用户改到一半'
   ta.dispatch('input')
   ta.dispatch('keydown', { key: 'Enter' })
   await tick()
   const wrap = h.wrap()
-  assert.ok(wrap && wrap.isConnected, '回撤失败不得关闭编辑器')
+  assert.ok(wrap && wrap.isConnected, '编辑写入失败不得关闭编辑器')
   assert.equal(textareaOf(wrap).value, '用户改到一半', '文本必须原样保留')
   assert.equal(statusOf(wrap).hidden, false)
   assert.match(statusOf(wrap).textContent, /boom/)
 })
 
-test('C3 回撤成功但发送被拒：文本放进草稿，不留「看不见的重试态」', async () => {
+test('C3 编辑已生效但发送被拒：不写草稿/不回填 composer；出现独立重试 UI', async () => {
   const h = openEditor({ sendResult: { ok: false, stage: 'send', reason: 'session-busy' } })
   textareaOf(h.wrap()).value = '改后的文本'
   textareaOf(h.wrap()).dispatch('keydown', { key: 'Enter' })
   await tick()
-  assert.deepEqual(h.calls.stash, [['session-95fa', '改后的文本']], '文本必须回填到该会话草稿')
+  assert.deepEqual(h.calls.stash, [], '不得把改后文本回填到该会话草稿/composer')
   assert.equal(h.calls.notify.length, 1)
   assert.equal(h.calls.notify[0][1], 'warn')
-  assert.equal(h.wrap(), null, '编辑器关闭（所在行已被回撤重建）')
+  assert.equal(h.wrap(), null, '编辑器关闭（所在行已被编辑替换重建）')
+  const bar = h.g.document.getElementById('dsh-message-ops-edit-retry')
+  assert.ok(bar, '必须出现独立于消息行/composer 的重试 UI')
+  assert.match(bar.querySelector('.mopsEditRetryReason').textContent, /session-busy/)
+  assert.match(bar.querySelector('[data-mops-edit-retry="retry"]').textContent, /重试发送|Retry sending/)
+  assert.match(bar.querySelector('[data-mops-edit-retry="abandon"]').textContent, /放弃发送|Discard sending/)
+  assert.equal(h.g.localStorage.getItem('dsh.conversation.session-95fa'), null, '不得写会话草稿键')
 })
 
 // ── D · 运行态 / 重挂 ────────────────────────────────────────────────────

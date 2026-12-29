@@ -26,8 +26,8 @@
  * @module stage-store
  */
 import fs from 'node:fs'
-import os from 'node:os'
 import path from 'node:path'
+import { resolveDshHome } from './dsh-home.js'
 
 /** 允许的动作类型：revert（回撤到某条）/ delete（遮蔽单条）/ restore（重放恢复）。 */
 export const STAGE_KINDS = Object.freeze(['revert', 'delete', 'restore'])
@@ -35,16 +35,14 @@ export const STAGE_KINDS = Object.freeze(['revert', 'delete', 'restore'])
 export const STAGE_MAX_AGE_MS = 24 * 60 * 60 * 1000
 /** 默认的「无操作自动提交」延迟（0.66.0 起可配置，见 config.stageCommitDelayMs）。 */
 export const DEFAULT_STAGE_COMMIT_DELAY_MS = 10_000
+/** stage 文件大小上限（合法 stage 是几百字节的元数据；超限按损坏处理，避免同步整份读入）。 */
+export const MAX_STAGE_FILE_BYTES = 64 * 1024
 /** 目录与文件名里只允许这些字符（会话 id 是未校验的 branded string，落路径前必须收敛）。 */
 const SAFE_ID_RE = /^[A-Za-z0-9._-]{1,200}$/
 
-function dshHome() {
-  return process.env.DSH_HOME || path.join(os.homedir(), '.dsh')
-}
-
 /** stage 目录（测试通过 DSH_HOME 隔离）。 */
 export function stageDir() {
-  return path.join(dshHome(), 'message-ops', 'stage')
+  return path.join(resolveDshHome(), 'message-ops', 'stage')
 }
 
 /** 会话 id 归一化成文件名用的裸 id（接受 `session-<uuid>` 与裸 uuid 两种拼写）。 */
@@ -66,6 +64,9 @@ export function validateStage(input) {
   if (!input || typeof input !== 'object' || Array.isArray(input)) throw new Error('stage must be an object')
   const kind = String(input.kind || '')
   if (!STAGE_KINDS.includes(kind)) throw new Error(`invalid stage kind (expected ${STAGE_KINDS.join('|')})`)
+  const sessionId = typeof input.sessionId === 'string' ? input.sessionId : ''
+  const bareSid = bareStageId(sessionId)
+  if (sessionId.length > 200 || !SAFE_ID_RE.test(bareSid)) throw new Error('invalid stage sessionId')
   if (!Number.isSafeInteger(input.seq) || input.seq < 0) throw new Error('invalid stage seq')
   if (input.upToSeq !== undefined && input.upToSeq !== null && (!Number.isSafeInteger(input.upToSeq) || input.upToSeq < 0)) {
     throw new Error('invalid stage upToSeq')
@@ -78,7 +79,7 @@ export function validateStage(input) {
   const persistedCommitAt = Number.isSafeInteger(input.commitAt) ? input.commitAt : createdAt + ttlMs
   return {
     v: 1,
-    sessionId: String(input.sessionId || ''),
+    sessionId,
     kind,
     seq: input.seq,
     upToSeq: Number.isSafeInteger(input.upToSeq) ? input.upToSeq : null,
@@ -104,6 +105,32 @@ function warnOnce(file, message, detail) {
   return true
 }
 
+/** 有界读取 fd（最多 maxBytes；超限返回 null，不把整份文件读进内存）。 */
+function readBoundedUtf8(fd, maxBytes) {
+  const chunks = []
+  let total = 0
+  const buffer = Buffer.allocUnsafe(8192)
+  for (;;) {
+    const n = fs.readSync(fd, buffer, 0, buffer.length, null)
+    if (n === 0) break
+    total += n
+    if (total > maxBytes) return null
+    chunks.push(Buffer.from(buffer.subarray(0, n)))
+  }
+  return Buffer.concat(chunks, total).toString('utf8')
+}
+
+/** 目录权限收紧到 0700（既有目录可能由更宽松 umask 创建）。 */
+function tightenPrivateDir(dir) {
+  fs.mkdirSync(dir, { recursive: true, mode: 0o700 })
+  if (process.platform === 'win32') return
+  try {
+    fs.chmodSync(dir, 0o700)
+  } catch (err) {
+    if (!(err && err.code === 'ENOENT')) throw err
+  }
+}
+
 export function readStage(sessionId, options = {}) {
   let file
   try {
@@ -111,17 +138,53 @@ export function readStage(sessionId, options = {}) {
   } catch {
     return null
   }
+  let fd
+  try {
+    // O_NOFOLLOW 封住 lstat 与 open 之间的 symlink 替换窗口；O_NONBLOCK 防止
+    // 条目被换成 FIFO 时同步 open 永久阻塞；fstat 再判普通文件/大小。
+    fd = fs.openSync(
+      file,
+      fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW || 0) | (fs.constants.O_NONBLOCK || 0),
+    )
+  } catch (err) {
+    if (err && err.code === 'ELOOP') {
+      warnOnce(file, '[message-ops] stage entry is not a regular file, ignoring:', file)
+      return null
+    }
+    if (!(err && err.code === 'ENOENT')) warnOnce(file, '[message-ops] stage stat failed:', String((err && err.message) || err))
+    return null
+  }
   let raw
   try {
-    raw = fs.readFileSync(file, 'utf8')
+    const info = fs.fstatSync(fd)
+    if (!info.isFile()) {
+      warnOnce(file, '[message-ops] stage entry is not a regular file, ignoring:', file)
+      return null
+    }
+    if (info.size > MAX_STAGE_FILE_BYTES) {
+      warnOnce(file, '[message-ops] stage file is too large, ignoring:', `${info.size} bytes`)
+      return null
+    }
+    raw = readBoundedUtf8(fd, MAX_STAGE_FILE_BYTES)
+    if (raw === null) {
+      warnOnce(file, '[message-ops] stage file is too large, ignoring:', `>${MAX_STAGE_FILE_BYTES} bytes`)
+      return null
+    }
   } catch (err) {
     // 没有 stage 是常态；但 EACCES/EIO 之类必须留痕，否则「点回撤毫无反应」无从排查。
     if (!(err && err.code === 'ENOENT')) warnOnce(file, '[message-ops] stage read failed:', String((err && err.message) || err))
     return null
+  } finally {
+    try {
+      fs.closeSync(fd)
+    } catch {
+      /* best effort */
+    }
   }
   try {
     const parsed = JSON.parse(raw)
     const stage = validateStage(parsed)
+    if (bareStageId(stage.sessionId) !== bareStageId(sessionId)) throw new Error('stage sessionId does not match its file')
     if (Date.now() > stage.expiresAt && !(options && options.allowExpired === true)) return null
     return stage
   } catch (err) {
@@ -137,28 +200,41 @@ let tmpSequence = 0
 export function writeStage(input) {
   const stage = validateStage(input)
   const file = stagePath(stage.sessionId)
-  fs.mkdirSync(stageDir(), { recursive: true, mode: 0o700 })
+  tightenPrivateDir(path.dirname(stageDir()))
+  tightenPrivateDir(stageDir())
   // tmp 名必须**进程内唯一且可重入**：旧实现只用 `pid + Date.now()`，
   // 同一毫秒内两次 stage（两个标签页几乎同时点回滚）会撞同一路径，
   // 第二个 `open(...,'wx')` 抛 EEXIST —— 表现为随机的 500，且第一次的
   // 内容还在 tmp 里没被 rename。序号 + 随机后缀同时解决撞名与跨进程同名。
   tmpSequence = (tmpSequence + 1) % 1_000_000
   const tmp = `${file}.${process.pid}.${Date.now()}.${tmpSequence}.${Math.random().toString(36).slice(2, 8)}.tmp`
-  // 先以 `wx` 独占创建（0600）证明路径未被占用，再整体写 tmp，最后原子 rename。
-  // ⚠️ 未做 fsync：进程崩溃可能丢 stage（丢失是**安全**方向：日志未改动），
-  // 崩溃也可能留下 tmp（`listStages` 只认 .json，不会被误读）。要强持久化再加 fsync。
-  const fd = fs.openSync(tmp, 'wx', 0o600)
-  fs.closeSync(fd)
+  // 独占创建 + O_NOFOLLOW + 0600；写入/关闭都走同一个 fd，避免关闭后按路径重开
+  // 被替换成 symlink。未做 fsync（丢失是安全方向；崩溃残留 tmp 不会被 listStages 误读）。
+  const flags = fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_EXCL | (fs.constants.O_NOFOLLOW || 0)
+  let fd
   try {
-    fs.writeFileSync(tmp, JSON.stringify(stage, null, 2) + '\n')
-    fs.renameSync(tmp, file)
+    fd = fs.openSync(tmp, flags, 0o600)
+    fs.fchmodSync(fd, 0o600)
+    fs.writeFileSync(fd, JSON.stringify(stage, null, 2) + '\n')
   } catch (error) {
-    // 失败必须清掉自己创建的 tmp：留着会在 stage 目录里堆积垃圾（`listStages`
-    // 只认 `.json`，不会误读，但磁盘会慢慢变脏）。
+    if (fd !== undefined) {
+      try { fs.closeSync(fd) } catch { /* best effort */ }
+    }
     try {
       fs.unlinkSync(tmp)
     } catch {
       /* tmp 已被 rename 或本就不存在 */
+    }
+    throw error
+  }
+  try {
+    fs.closeSync(fd)
+    fs.renameSync(tmp, file)
+  } catch (error) {
+    try {
+      fs.unlinkSync(tmp)
+    } catch {
+      /* best effort */
     }
     throw error
   }
@@ -225,10 +301,11 @@ export function listStageFiles() {
     const full = path.join(stageDir(), entry.name)
     let stat
     try {
-      stat = fs.statSync(full)
+      stat = fs.lstatSync(full)
     } catch {
       continue
     }
+    if (!stat.isFile() || stat.isSymbolicLink()) continue
     out.push({ name: entry.name, path: full, bare: entry.name.slice(0, -'.json'.length), size: stat.size, mtimeMs: stat.mtimeMs })
   }
   out.sort((a, b) => a.mtimeMs - b.mtimeMs)

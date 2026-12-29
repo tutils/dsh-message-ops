@@ -5,6 +5,7 @@
  * but search must still match text beyond the 160-char list snippet.
  */
 import test from 'node:test'
+import { makeTempDir } from './_tmp.js'
 import assert from 'node:assert/strict'
 import fs from 'node:fs'
 import os from 'node:os'
@@ -16,7 +17,7 @@ import { encodeSessionFile } from '../src/session-file.js'
 const SID = 'session-33333333-3333-4333-8333-333333333333'
 
 function setup(t) {
-  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'mops-search-'))
+  const home = makeTempDir('mops-search-')
   const prev = process.env.DSH_HOME
   process.env.DSH_HOME = home
   const dir = path.join(home, 'sessions', '--tmp-project--', SID)
@@ -80,7 +81,13 @@ test('compact view drops heavy fields but keeps visibility state and counts', as
   assert.equal(compact.messages[0].turnStartSeq, null, '无 turn 结构时必须是 null，不能是 undefined')
   assert.equal(compact.messages[1].shadowed, true)
   assert.equal(compact.messages[2].shadowed, true)
+  assert.equal(compact.messages[0].ownShadowed, false)
+  assert.equal(compact.messages[1].ownShadowed, true, '回滚/删除 marker 遮蔽的行归 own')
+  assert.equal(compact.messages[2].ownShadowed, true, '回滚/删除 marker 遮蔽的行归 own')
+  assert.equal(compact.messages[3].ownShadowed, false, 'marker 自身不被遮蔽')
   assert.equal(compact.shadowedCount, 2)
+  assert.equal(compact.editShadowedCount, 0)
+  assert.equal(compact.hostShadowedCount, 0)
   assert.equal(compact.markerCount, 1)
   assert.equal(compact.visibleCount, 2)
   // 0.37.5：未打开／无标题的会话改为「首条真实用户消息」做确认标题（宿主同语义），
@@ -89,7 +96,7 @@ test('compact view drops heavy fields but keeps visibility state and counts', as
 })
 
 test('compact 的 turnStartSeq 精确指向该消息所在 turn 的 turn/start', async (t) => {
-  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'mops-turn-'))
+  const home = makeTempDir('mops-turn-')
   const prev = process.env.DSH_HOME
   process.env.DSH_HOME = home
   t.after(() => {
@@ -126,7 +133,7 @@ test('compact 的 turnStartSeq 精确指向该消息所在 turn 的 turn/start',
 test('标题口径：`session/title` 事件优先于「首条用户消息」启发式（srv-audit D24）', async (t) => {
   // 宿主把标题落成 session/title 事件并由投影折叠最后一条；插件此前只认
   // 投影行/header/首条用户消息 → 未打开过的会话标题与侧栏不一致。
-  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'mops-title-events-'))
+  const home = makeTempDir('mops-title-events-')
   const prev = process.env.DSH_HOME
   process.env.DSH_HOME = home
   t.after(() => {
@@ -152,7 +159,7 @@ test('标题口径：`session/title` 事件优先于「首条用户消息」启�
 
 test('compact 投影带 replayed / replayedFrom（面板识别恢复副本，0.49.0）', async (t) => {
   // 全量视图一直有这两个字段；compact 漏投影 → 面板无法区分「恢复副本」与真人发言。
-  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'mops-compact-replayed-'))
+  const home = makeTempDir('mops-compact-replayed-')
   const prev = process.env.DSH_HOME
   process.env.DSH_HOME = home
   t.after(() => {
@@ -201,7 +208,7 @@ test('compact 投影带 replayed / replayedFrom（面板识别恢复副本，0.4
 test('搜索结果带 replayed / replayedFrom（副本在搜索里也能被识别，0.50.0）', async t => {
   // 副本行在 /messages 早就有这两个字段；/search 的结果投影之前漏了 →
   // 同一副本在列表里有徽标、在搜索结果里与真人发言无法区分。
-  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'mops-search-replayed-'))
+  const home = makeTempDir('mops-search-replayed-')
   const prev = process.env.DSH_HOME
   process.env.DSH_HOME = home
   t.after(() => {

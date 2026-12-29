@@ -41,6 +41,9 @@ window.__ModuleLoader__.load({
     const OVERLAY_SLOT = 'shell.overlay'
     const ARCHIVE_API = '/session-manager/api/archive'
     const DELETE_API = '/session-manager/api/delete'
+    const CHANGED_EVENT = 'dsh-message-ops:changed'
+    const REQUEST_TIMEOUT_MS = 15_000
+    let requestTimeoutMs = REQUEST_TIMEOUT_MS
 
     // --- locale -----------------------------------------------------------------
     const zh = {
@@ -64,6 +67,7 @@ window.__ModuleLoader__.load({
       'dialog.failed': '操作失败：{message}',
       'actionFailed': '操作失败：{message}',
       'timeout': '请求超时',
+      'errorHttp': '请求失败（HTTP {status}）',
     }
     const en = {
       'menu.delete': 'Archive / delete session',
@@ -86,6 +90,7 @@ window.__ModuleLoader__.load({
       'dialog.failed': 'Action failed: {message}',
       'actionFailed': 'Action failed: {message}',
       'timeout': 'Request timed out',
+      'errorHttp': 'Request failed (HTTP {status})',
     }
 
     /**
@@ -95,7 +100,7 @@ window.__ModuleLoader__.load({
      * @returns `'zh'` or `'en'`.
      */
     function activeLang() {
-      if (typeof document !== 'undefined' && document.documentElement !== null) {
+      if (typeof document !== 'undefined' && document.documentElement != null) {
         const primary = String(document.documentElement.lang || '').toLowerCase().split('-')[0]
         if (primary === 'zh' || primary === 'en') return primary
       }
@@ -112,7 +117,7 @@ window.__ModuleLoader__.load({
     function translate(key, vars) {
       const dict = activeLang() === 'zh' ? zh : en
       let text = dict[key]
-      if (text === undefined && localeService !== null && typeof localeService.translate === 'function') {
+      if (text === undefined && localeService != null && typeof localeService.translate === 'function') {
         const served = localeService.translate(NS, key)
         if (typeof served === 'string' && served !== key) text = served
       }
@@ -126,7 +131,7 @@ window.__ModuleLoader__.load({
     function useLocaleRevision() {
       const [, setRevision] = useState(0)
       useEffect(() => {
-        if (localeService === null || typeof localeService.subscribe !== 'function') return undefined
+        if (localeService == null || typeof localeService.subscribe !== 'function') return undefined
         return localeService.subscribe(() => setRevision((value) => value + 1))
       }, [])
     }
@@ -151,6 +156,87 @@ window.__ModuleLoader__.load({
       return TrashIcon !== undefined ? React.createElement(TrashIcon, { size }) : React.createElement(TrashFallback, { size })
     }
 
+    function focusablesIn(root) {
+      if (!root || typeof root.querySelectorAll !== 'function') return []
+      const selector =
+        'button:not([disabled]),[href],input:not([disabled]),select:not([disabled]),textarea:not([disabled]),[tabindex]:not([tabindex="-1"])'
+      return Array.prototype.slice.call(root.querySelectorAll(selector)).filter(el => {
+        if (el.getAttribute('aria-hidden') === 'true') return false
+        return el.offsetWidth > 0 || el.offsetHeight > 0 || (typeof el.getClientRects === 'function' && el.getClientRects().length > 0)
+      })
+    }
+
+    /** 把模态层之外的背景兄弟节点对键盘/读屏隔离；返回精确还原函数。 */
+    function isolateFromBackground(overlay) {
+      if (!overlay || !overlay.parentElement || typeof document === 'undefined' || !document.body) return null
+      const chain = new Set()
+      let el = overlay
+      while (el && el !== document.body) {
+        chain.add(el)
+        el = el.parentElement
+      }
+      if (el !== document.body) return null
+      const hidden = []
+      for (const node of chain) {
+        const parent = node.parentElement
+        if (!parent || !parent.children) continue
+        for (const sib of Array.from(parent.children)) {
+          if (sib === node || chain.has(sib)) continue
+          if (sib.tagName === 'SCRIPT' || sib.tagName === 'STYLE' || sib.tagName === 'LINK') continue
+          hidden.push({ node: sib, inert: sib.getAttribute('inert'), aria: sib.getAttribute('aria-hidden') })
+          sib.setAttribute('inert', '')
+          sib.setAttribute('aria-hidden', 'true')
+        }
+      }
+      return () => {
+        for (const item of hidden) {
+          if (item.inert === null) item.node.removeAttribute('inert')
+          else item.node.setAttribute('inert', item.inert)
+          if (item.aria === null) item.node.removeAttribute('aria-hidden')
+          else item.node.setAttribute('aria-hidden', item.aria)
+        }
+      }
+    }
+
+    /** 元素当前是否适合作为焦点归还目标（已卸载/失能/不可见的不算）。 */
+    function canRestoreFocus(el) {
+      if (!el || el.isConnected === false || el.disabled === true || typeof el.focus !== 'function') return false
+      if (typeof el.tagName === 'string' && el.tagName.toUpperCase() === 'BODY') return false
+      if (el.hidden === true) return false
+      if (
+        typeof el.getClientRects === 'function'
+        && el.getClientRects().length === 0
+        && typeof el.offsetWidth === 'number'
+        && !(el.offsetWidth > 0)
+        && !(el.offsetHeight > 0)
+      ) return false
+      return true
+    }
+
+    /** 尝试聚焦；失败或目标不可用返回 false。 */
+    function restoreFocusTo(el) {
+      if (!canRestoreFocus(el)) return false
+      try {
+        el.focus()
+        return true
+      } catch {
+        return false
+      }
+    }
+
+    /** 菜单项随菜单卸载后，焦点回退到该会话的侧栏行（可聚焦 treeitem）。 */
+    function restoreFocusForSession(sessionId) {
+      if (typeof document === 'undefined' || typeof document.querySelector !== 'function') return false
+      if (typeof sessionId !== 'string' || sessionId === '') return false
+      const escaped = sessionId.replace(/\\/g, '\\\\').replace(/"/g, '\\"')
+      const row = document.querySelector(`[data-row-key="session:${escaped}"]`)
+      if (restoreFocusTo(row)) return true
+      if (row && typeof row.querySelector === 'function') {
+        return restoreFocusTo(row.querySelector('button'))
+      }
+      return false
+    }
+
     // --- styles ------------------------------------------------------------------
     const css = `
 .sdel-menuItem{display:flex;align-items:center;gap:8px;width:100%;padding:6px 12px;border:0;background:transparent;color:var(--dsw-alias-label-primary,#0f1115);font:inherit;font-size:13px;line-height:20px;text-align:left;border-radius:6px;cursor:pointer}
@@ -159,7 +245,7 @@ window.__ModuleLoader__.load({
 .sdel-dialog{box-sizing:border-box;width:min(92vw,520px);max-height:min(86vh,680px);overflow:auto;background:var(--dsw-alias-bg-layer-1,#fff);color:var(--dsw-alias-label-primary,#0f1115);border-radius:12px;box-shadow:0 18px 48px rgba(15,17,21,.28);padding:16px 18px;display:flex;flex-direction:column;gap:10px}
 .sdel-title{font-size:14px;font-weight:500;line-height:20px}
 .sdel-meta{display:flex;flex-direction:column;gap:2px;font-size:13px;line-height:19px;color:var(--dsw-alias-label-primary,#0f1115)}
-.sdel-metaLabel{font-size:11px;line-height:16px;color:var(--dsw-alias-label-tertiary,#8a8a8e)}
+.sdel-metaLabel{font-size:11px;line-height:16px;color:var(--dsw-alias-label-secondary,#61666b)}
 .sdel-id{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:12px;line-height:18px;color:var(--dsw-alias-label-secondary,#61666b);word-break:break-all}
 .sdel-desc{font-size:13px;line-height:20px;color:var(--dsw-alias-label-secondary,#61666b)}
 .sdel-warn{font-size:13px;line-height:19px;color:var(--dsw-alias-state-warn-primary,#c99a06);background:color-mix(in srgb,var(--dsw-alias-state-warn-primary,#c99a06) 10%,transparent);border-radius:8px;padding:8px 10px}
@@ -170,8 +256,9 @@ window.__ModuleLoader__.load({
 .sdel-btn{border:1px solid var(--dsw-alias-border-l2,#e6e6e6);background:transparent;color:var(--dsw-alias-label-primary,#0f1115);font:inherit;font-size:13px;line-height:18px;padding:5px 12px;border-radius:8px;cursor:pointer}
 .sdel-btn:hover{background:var(--dsw-alias-interactive-bg-hover,rgba(128,128,128,.12))}
 .sdel-btn[disabled]{opacity:.5;cursor:default}
-.sdel-dangerSolid{background:var(--dsw-alias-state-error-primary,#e5484d);border-color:var(--dsw-alias-state-error-primary,#e5484d);color:#fff}
-.sdel-dangerSolid:hover{background:var(--dsw-alias-state-error-primary,#e5484d)}
+.sdel-dangerSolid{background:var(--dsw-alias-state-error-primary,#e5484d);border-color:var(--dsw-alias-state-error-primary,#e5484d);color:#fff;background:color-mix(in srgb,var(--dsw-alias-state-error-primary,#e5484d) 75%,#000);border-color:color-mix(in srgb,var(--dsw-alias-state-error-primary,#e5484d) 75%,#000)}
+.sdel-dangerSolid:hover{background:var(--dsw-alias-state-error-primary,#e5484d);background:color-mix(in srgb,var(--dsw-alias-state-error-primary,#e5484d) 75%,#000)}
+@supports (color:color-mix(in srgb,red 50%,blue)){.sdel-error{color:color-mix(in srgb,var(--dsw-alias-state-error-primary,#e5484d) 55%,var(--dsw-alias-label-primary,#0f1115))}.sdel-warn{color:color-mix(in srgb,var(--dsw-alias-state-warn-primary,#c99a06) 55%,var(--dsw-alias-label-primary,#0f1115))}}
 `
     const CSS_TAG_ID = 'dsh-session-delete/Dialog.css'
     if (typeof document !== 'undefined' && document.querySelector(`style[data-plugin-css="${CSS_TAG_ID}"]`) === null) {
@@ -205,6 +292,60 @@ window.__ModuleLoader__.load({
       }
     }
 
+    /**
+     * POST one JSON request with a timeout. The timeout error is localized; hosts
+     * without AbortController fall back to a promise race so tests and old
+     * environments still surface the timeout instead of hanging forever.
+     * @param endpoint - archive or delete API path.
+     * @param payload - JSON body.
+     * @returns the fetch response.
+     */
+    async function postJson(endpoint, payload) {
+      const controller = typeof AbortController === 'function' ? new AbortController() : null
+      let timedOut = false
+      let timer = null
+      const timeoutMs = requestTimeoutMs
+      const timeoutError = () => new Error(translate('timeout'))
+      const request = fetch(endpoint, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify(payload),
+        ...(controller ? { signal: controller.signal } : {}),
+      })
+      let timeoutPromise = null
+      if (timeoutMs > 0) {
+        timeoutPromise = new Promise((_, reject) => {
+          timer = setTimeout(() => {
+            timedOut = true
+            if (controller) {
+              try {
+                controller.abort()
+              } catch {
+                /* abort 失败时仍由 race 拒绝 */
+              }
+            }
+            reject(timeoutError())
+          }, timeoutMs)
+        })
+      }
+      try {
+        return timeoutPromise ? await Promise.race([request, timeoutPromise]) : await request
+      } catch (error) {
+        if (timedOut || (error && error.name === 'AbortError')) throw timeoutError()
+        throw error
+      } finally {
+        if (timer !== null) clearTimeout(timer)
+        // race 已拒绝时请求本身稍后也可能拒绝；挂一个空 catch 避免未处理拒绝。
+        if (timeoutPromise && timedOut) {
+          try {
+            Promise.resolve(request).catch(() => {})
+          } catch {
+            /* noop */
+          }
+        }
+      }
+    }
+
     // --- sidebar menu item -------------------------------------------------------
     /**
      * Session-row "..." menu entry. The slot hands the row identity directly,
@@ -212,28 +353,21 @@ window.__ModuleLoader__.load({
      * @param props - slot props (`sessionId`, `displayTitle`, `useMenuOpenState`, `useSessions`).
      * @returns the menu item.
      */
-    function SidebarDeleteMenuItem(props) {
+    function SidebarDeleteMenuButton(props) {
       useLocaleRevision()
       const sessionId = typeof props.sessionId === 'string' ? props.sessionId : ''
       const displayTitle = typeof props.displayTitle === 'string' ? props.displayTitle : ''
-      const summary = typeof props.useSessions === 'function'
-        ? props.useSessions((state) => (state?.byId ? state.byId[sessionId] : undefined))
-        : undefined
+      const summary = props.summary
       const running = summary !== undefined ? summary.running === true : false
-      let closeMenu = null
-      try {
-        if (typeof props.useMenuOpenState === 'function') {
-          const pair = props.useMenuOpenState()
-          if (Array.isArray(pair) && typeof pair[1] === 'function') closeMenu = pair[1]
-        }
-      } catch {
-        closeMenu = null
-      }
+      const closeMenu = typeof props.closeMenu === 'function' ? props.closeMenu : null
       return React.createElement('button', {
         type: 'button',
         role: 'menuitem',
         className: 'sdel-menuItem',
-        onClick: () => {
+        onClick: (event) => {
+          const trigger = event && event.currentTarget && typeof event.currentTarget.focus === 'function'
+            ? event.currentTarget
+            : null
           try {
             if (closeMenu !== null) closeMenu(false)
           } catch {
@@ -243,9 +377,48 @@ window.__ModuleLoader__.load({
             sessionId,
             title: summary?.title ?? displayTitle,
             running,
+            trigger,
           })
         },
       }, renderTrash(16), React.createElement('span', null, translate('menu.delete')))
+    }
+
+    // 可选 hook 由固定包装组件分别无条件调用：不在同一个组件里按 props 是否存在
+    // 条件调用 hook（React hooks 顺序必须稳定）。
+    function SidebarDeleteMenuWithMenu(props) {
+      let closeMenu = null
+      try {
+        const pair = props.useMenuOpenState()
+        if (Array.isArray(pair) && typeof pair[1] === 'function') closeMenu = pair[1]
+      } catch {
+        closeMenu = null
+      }
+      return React.createElement(SidebarDeleteMenuButton, { ...props, closeMenu })
+    }
+
+    function SidebarDeleteMenuNoMenu(props) {
+      return React.createElement(SidebarDeleteMenuButton, { ...props, closeMenu: null })
+    }
+
+    function SidebarDeleteMenuWithSessions(props) {
+      const summary = props.useSessions((state) => (state?.byId ? state.byId[props.sessionId] : undefined))
+      const next = { ...props, summary }
+      return typeof props.useMenuOpenState === 'function'
+        ? React.createElement(SidebarDeleteMenuWithMenu, next)
+        : React.createElement(SidebarDeleteMenuNoMenu, next)
+    }
+
+    function SidebarDeleteMenuWithoutSessions(props) {
+      const next = { ...props, summary: undefined }
+      return typeof props.useMenuOpenState === 'function'
+        ? React.createElement(SidebarDeleteMenuWithMenu, next)
+        : React.createElement(SidebarDeleteMenuNoMenu, next)
+    }
+
+    function SidebarDeleteMenuItem(props) {
+      return typeof props.useSessions === 'function'
+        ? React.createElement(SidebarDeleteMenuWithSessions, props)
+        : React.createElement(SidebarDeleteMenuWithoutSessions, props)
     }
 
     // --- shared dialog -----------------------------------------------------------
@@ -261,16 +434,26 @@ window.__ModuleLoader__.load({
       const [error, setError] = useState(null)
       const [notFound, setNotFound] = useState(false)
       const busyRef = useRef(false)
+      // 请求代次：每次打开新目标/关闭对话框递增。慢响应（成功/失败/finally）
+      // 落地前必须比对代次，不得把旧目标的结算写到新目标上或解掉新请求的 busy 锁。
+      const genRef = useRef(0)
+      const overlayRef = useRef(null)
+      const dialogRef = useRef(null)
+      const triggerRef = useRef(null)
 
       useEffect(() => {
         const handler = (event) => {
           const detail = event?.detail ?? {}
           const sessionId = typeof detail.sessionId === 'string' ? detail.sessionId : ''
+          genRef.current += 1
+          const trigger = detail.trigger && typeof detail.trigger.focus === 'function'
+            ? detail.trigger
+            : null
           if (sessionId === '') {
-            setTarget({ sessionId: '', title: detail.title ?? null, running: false })
+            setTarget({ sessionId: '', title: detail.title ?? null, running: false, trigger })
             setNotFound(true)
           } else {
-            setTarget({ sessionId, title: detail.title ?? null, running: detail.running === true })
+            setTarget({ sessionId, title: detail.title ?? null, running: detail.running === true, trigger })
             setNotFound(false)
           }
           setAck(false)
@@ -284,6 +467,7 @@ window.__ModuleLoader__.load({
 
       const close = useCallback(() => {
         if (busyRef.current) return
+        genRef.current += 1
         setTarget(null)
         setError(null)
         setAck(false)
@@ -292,52 +476,110 @@ window.__ModuleLoader__.load({
 
       useEffect(() => {
         if (target === null) return undefined
+        const explicit = target.trigger ?? null
+        const active = typeof document !== 'undefined' ? document.activeElement : null
+        triggerRef.current = explicit !== null
+          ? explicit
+          : active && active !== document.body && active !== document.documentElement
+            ? active
+            : null
+        const dialog = dialogRef.current
+        try {
+          if (dialog && typeof dialog.focus === 'function') dialog.focus()
+        } catch {
+          /* 初始聚焦失败不阻断对话框 */
+        }
+        const restoreBackground = overlayRef.current ? isolateFromBackground(overlayRef.current) : null
         const onKey = (event) => {
-          if (event.key === 'Escape' && !busyRef.current) {
+          if (event.key === 'Escape') {
+            if (busyRef.current) return
             event.stopPropagation()
             setTarget(null)
             setError(null)
             setAck(false)
+            return
+          }
+          if (event.key !== 'Tab') return
+          const scope = dialogRef.current
+          if (!scope) return
+          const nodes = focusablesIn(scope)
+          if (nodes.length === 0) {
+            event.preventDefault()
+            if (typeof scope.focus === 'function') scope.focus()
+            return
+          }
+          const first = nodes[0]
+          const last = nodes[nodes.length - 1]
+          const active = document.activeElement
+          if (active === scope || !(typeof scope.contains === 'function' ? scope.contains(active) : false)) {
+            event.preventDefault()
+            ;(event.shiftKey ? last : first).focus()
+          } else if (event.shiftKey && active === first) {
+            event.preventDefault()
+            last.focus()
+          } else if (!event.shiftKey && active === last) {
+            event.preventDefault()
+            first.focus()
           }
         }
         document.addEventListener('keydown', onKey, true)
-        return () => document.removeEventListener('keydown', onKey, true)
+        return () => {
+          document.removeEventListener('keydown', onKey, true)
+          if (restoreBackground) restoreBackground()
+          const trigger = triggerRef.current
+          triggerRef.current = null
+          if (!restoreFocusTo(trigger)) restoreFocusForSession(target?.sessionId)
+        }
       }, [target])
 
       const confirm = useCallback(async () => {
         if (target === null || target.sessionId === '' || busyRef.current) return
+        const gen = genRef.current
+        const current = () => gen === genRef.current
         busyRef.current = true
         setBusy(true)
         setError(null)
         try {
           // 勾选 = 永久删除；不勾选 = 归档（可恢复）。
           const endpoint = ack ? DELETE_API : ARCHIVE_API
-          const response = await fetch(endpoint, {
-            method: 'POST',
-            headers: { 'content-type': 'application/json' },
-            body: JSON.stringify({ sessionId: target.sessionId }),
-          })
+          const response = await postJson(endpoint, { sessionId: target.sessionId })
           let body = null
           try {
             body = await response.json()
           } catch {
-            throw new Error(`HTTP ${response.status}`)
+            throw new Error(translate('errorHttp', { status: response.status }))
           }
           if (body === null || typeof body !== 'object' || body.ok !== true) {
-            const failure = new Error((body && body.error && body.error.message) || `HTTP ${response.status}`)
+            const failure = new Error(
+              (body && body.error && body.error.message) || translate('errorHttp', { status: response.status }),
+            )
             failure.code = body && body.error && body.error.code
             throw failure
           }
-          setTarget(null)
-          setAck(false)
-          setNotFound(false)
+          if (current()) {
+            setTarget(null)
+            setAck(false)
+            setNotFound(false)
+          }
+          try {
+            window.dispatchEvent(
+              new CustomEvent(CHANGED_EVENT, {
+                detail: { sessionId: target.sessionId, kind: 'session-delete' },
+              }),
+            )
+          } catch {
+            // 没有 window/CustomEvent 的组合下广播失败不影响已完成的删除。
+          }
           await refreshSessions()
         } catch (reason) {
+          if (!current()) return
           if (reason && reason.code === 'session-active') setError(translate('dialog.archiveActive'))
           else setError(translate('dialog.failed', { message: reason instanceof Error ? reason.message : String(reason) }))
         } finally {
-          busyRef.current = false
-          setBusy(false)
+          if (current()) {
+            busyRef.current = false
+            setBusy(false)
+          }
         }
       }, [target, ack])
 
@@ -354,6 +596,7 @@ window.__ModuleLoader__.load({
 
       const overlay = React.createElement('div', {
         className: 'sdel-overlay',
+        ref: overlayRef,
         onMouseDown: (event) => {
           if (event.target === event.currentTarget) close()
         },
@@ -362,6 +605,9 @@ window.__ModuleLoader__.load({
         role: 'dialog',
         'aria-modal': 'true',
         'aria-label': translate('dialog.title'),
+        'aria-busy': busy ? 'true' : undefined,
+        tabIndex: -1,
+        ref: dialogRef,
       },
       React.createElement('div', { className: 'sdel-title' }, translate('dialog.title')),
       React.createElement('div', { className: 'sdel-meta' },
@@ -410,6 +656,14 @@ window.__ModuleLoader__.load({
      * @returns nothing.
      */
     function apply(ctx) {
+      try {
+        const cfg = ctx && ctx.config
+        if (cfg && Number.isSafeInteger(cfg.deleteTimeoutMs) && cfg.deleteTimeoutMs > 0) {
+          requestTimeoutMs = cfg.deleteTimeoutMs
+        }
+      } catch {
+        // 配置不可读时保持默认 15s 超时。
+      }
       try {
         localeService = typeof ctx.get === 'function' ? ctx.get('locale') : null
       } catch {

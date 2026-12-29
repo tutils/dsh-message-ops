@@ -8,12 +8,19 @@
 
 | 项 | 值 |
 | --- | --- |
-| 宿主 | `/opt/dsh-0233`（DSH **0.2.3-alpha.3**，web profile） |
+| 宿主 | `/opt/dsh-0300rc`（DSH **0.3.0-rc.3**）与 `/tmp/dsh-0400a1`（DSH **0.4.0-alpha.1**，只读安装） |
 | 安装 | `DSH_HOME=<隔离 home> dsh plugin --profile web add /home/dsh/src/dsh-message-ops` |
 | 服务 | `DSH_HOME=<home> nohup dsh --profile web --no-open --port <309x> > server.log 2>&1 &` |
 | 鉴权 | 启动日志里的 `http://127.0.0.1:<port>/?token=…` → `curl -c jar.txt` 换 cookie |
 | 浏览器 | headless Chrome CDP **9346**（仅 UI/console 项需要） |
 | 隔离 | 每次验证独立 `DSH_HOME` + 独立端口；结束按 pid 精确 kill 并确认端口释放 |
+
+> 注：CI 的 `test` job 不安装 DSH 宿主（只跑 Node 语法/构建同步/测试/闸/perf）；独立 `host-contract`
+> job（0.80.4 起）分别安装 DSH 0.3.0-rc.3 与 0.4.0-alpha.1 的最小子包集合（`DSH_HOST`），运行
+> 7 个核心宿主契约测试 + `host-gate-edit-marker`（两腿各 75/75，skip=0）与 0.4 兼容闸
+> `package-compat-range`（4/4，skip=0），TAP 校验拒绝任何 skip。端点文档闸（0.80.5 起）同时
+> 扫描 `/api/message-ops/*` 与合并的 `/session-manager/api` 方法白名单。本地 `/opt/dsh-0300rc` +
+> `/tmp/dsh-0400a1` 的完整宿主验证结果仍记录在各报告中。
 
 约定：报告只写**可复核**的结论与数字；判定用 PASS/FAIL；证据文件放在报告里的路径下
 （`/tmp` 会被外部清理，因此结论与关键数字必须落到本目录）。
@@ -22,7 +29,38 @@
 
 | 日期 | 版本 | 主题 | 报告 |
 | --- | --- | --- | --- |
-| 2026-12-18 | 0.78.0 | 删除级联子代理 + 回收站成组恢复 + purge 标题校验修复 | [2026-12-12-0.2.2-rc.5-compat.md](2026-12-12-0.2.2-rc.5-compat.md) |
+| 2026-12-29 | 0.80.27 | 审查修复：路径包含精确判断、目标非目录 409、runBatches 单在途覆盖 reload | [2026-12-29-0.80.27-review-fixes.md](2026-12-29-0.80.27-review-fixes.md) |
+| 2026-12-29 | 0.80.26 | 回收站父级 symlink 越界写穿/递归删穿、snippet 代理对截断、manager 批量并发/abort | [2026-12-29-0.80.26-trash-symlink-snippets-bulk.md](2026-12-29-0.80.26-trash-symlink-snippets-bulk.md) |
+| 2026-12-28 | 0.80.25 | 日志异步单 fd 读/尾窗 symlink 409、manager archive 写锁与 no-op 409、客户端 toggleAgentTool 并发/abort | [2026-12-28-0.80.25-read-safety-manager-locks-toggle.md](2026-12-28-0.80.25-read-safety-manager-locks-toggle.md) |
+| 2026-12-28 | 0.80.24 | 磁盘故障注入（锁释放 EACCES、FIFO/symlink 安全读）、慢响应删除对话框代次、0.4 manager LH 100/100/75/100、暗色弹窗对比度 | [2026-12-28-0.80.24-fault-injection-mobile-lh.md](2026-12-28-0.80.24-fault-injection-mobile-lh.md) |
+| 2026-12-28 | 0.80.23 | commitStage unreachable 代际保护、color-mix 纯色 fallback、Node22/24+高负载+pack/安装最终复核 | [2026-12-28-0.80.23-stage-unreachable-fallback-final.md](2026-12-28-0.80.23-stage-unreachable-fallback-final.md) |
+| 2026-12-28 | 0.80.22 | xtab 广播/多 id/防抖/manager 刷新、stage 代际 upToSeq/opId、agent 工具畸形 args、boot-sweep 轮询、npm pack/安装冒烟 | [2026-12-28-0.80.22-xtab-stage-generation-tools.md](2026-12-28-0.80.22-xtab-stage-generation-tools.md) |
+| 2026-12-28 | 0.80.21 | 客户端注入静态锁/undo 引用计数/HMR dispose 清理、尾窗前导损坏与增长 maxWindow、derived parity CPU 时间判据、Node22/24 复核 | [2026-12-28-0.80.21-inject-lifecycle-tail-fuzz.md](2026-12-28-0.80.21-inject-lifecycle-tail-fuzz.md) |
+| 2026-12-28 | 0.80.20 | 0.4 manager 375px 真机、深色实底 danger 对比度、xproc .stale janitor、host-meta 源头脱敏、缺 storageDomain 降级、核心 fuzz 窗口真假值分歧 | [2026-12-28-0.80.20-dark-manager-stale-fuzz.md](2026-12-28-0.80.20-dark-manager-stale-fuzz.md) |
+| 2026-12-28 | 0.80.19 | 会话级写代际、服务端核心 fuzz（增量被动 marker/非合成 restore/prefix 截断）、0.4 375px 贴条/编辑器 | [2026-12-28-0.80.19-sidgen-corefuzz.md](2026-12-28-0.80.19-sidgen-corefuzz.md) |
+| 2026-12-28 | 0.80.18 | same-flight/回撤守卫、opId 迭代与深度、truncated fail-closed、0.3 剩余 LH 与 danger 对比度 | [2026-12-28-0.80.18-audit18-truncated-coalesce.md](2026-12-28-0.80.18-audit18-truncated-coalesce.md) |
+| 2026-12-27 | 0.80.17 | 回撤贴条并发合并（修 stale 回归）、面板焦点归还触发入口、批量子代理孤儿、opId 指纹 SHA-256/__proto__、真机补验 | [2026-12-27-0.80.17-revert-dock-coalesce-focus.md](2026-12-27-0.80.17-revert-dock-coalesce-focus.md) |
+| 2026-12-27 | 0.80.16 | 回收站胶囊错误态真机复验、stale 响应与 contenteditable 回焦、RevertDock 不抢焦点、测试 TMPDIR 迁移与守卫 | [2026-12-27-0.80.16-stale-tmpdir-focus.md](2026-12-27-0.80.16-stale-tmpdir-focus.md) |
+| 2026-12-27 | 0.80.15 | Lighthouse 复测、回收站胶囊错误态与自动重试、批量 opId 归一/warnings 脱敏、xproc janitor、Node22/24 多轮 | [2026-12-27-0.80.15-a11y-retest-trash-error-server-tail.md](2026-12-27-0.80.15-a11y-retest-trash-error-server-tail.md) |
+| 2026-12-27 | 0.80.14 | 0.4 Lighthouse/a11y 与 danger 对比度、批量端点/工具/xproc 审计、客户端代际封顶与 composer 回焦、CI 双 leg lockfile | [2026-12-27-0.80.14-a11y-batch-tools-ci-lock.md](2026-12-27-0.80.14-a11y-batch-tools-ci-lock.md) |
+| 2026-12-27 | 0.80.13 | 客户端在途缓存/text 守卫、Trash chip 回焦刷新、0.4 批量/locale 真机、服务端 FIFO/symlink/0字节修复、测试稳健化 | [2026-12-27-0.80.13-tests-footprint-cache-guards.md](2026-12-27-0.80.13-tests-footprint-cache-guards.md) |
+| 2026-12-27 | 0.80.12 | 自动提交失败计数代际去重（修 Node 22 CI D3 变体偶发失败） | [2026-12-27-0.80.12-auto-commit-generation.md](2026-12-27-0.80.12-auto-commit-generation.md) |
+| 2026-12-27 | 0.80.11 | 0.3/0.4 真机收尾与 Trash chip、管理端 GET body/错误映射/xproc 清理、缓存预算审计、多轮测试与端点闸回归 | [2026-12-27-0.80.11-real-ui-closeout-edge.md](2026-12-27-0.80.11-real-ui-closeout-edge.md) |
+| 2026-12-27 | 0.80.10 | 真机交互补完与弹窗焦点归还、quietArchive 侧栏 feed 澄清、xproc 文件加固/GET body、客户端缓存字节预算、慢测试拆分与 CI 可复现 | [2026-12-27-0.80.10-ui-focus-cache-xproc.md](2026-12-27-0.80.10-ui-focus-cache-xproc.md) |
+| 2026-12-27 | 0.80.9 | 0.4 真机端到端、长会话性能与 RevertDock a11y、服务端 O_NOFOLLOW/慢流/权限加固、测试清理与 CI 固定依赖 | [2026-12-27-0.80.9-e2e-perf-hardening.md](2026-12-27-0.80.9-e2e-perf-hardening.md) |
+| 2026-12-27 | 0.80.8 | 持续改进：fuzz/索引/增量派生修复、API 安全加固、客户端核心清理、隔离 0.3 真机交互与 RevertDock 竞态、0.4 worktree 全流程 | [2026-12-27-0.80.8-fuzz-sec-real-ui.md](2026-12-27-0.80.8-fuzz-sec-real-ui.md) |
+| 2026-12-27 | 0.80.7 | 0.4 完整 profile + 真实 worktree 全流程（quietArchive 回收站墓碑、恢复、官方归档对比、独立隔离宿主）与文档对齐；修 quietArchive 非宿主拼写写入归档集 | [2026-12-27-0.80.7-0.4-full-flow.md](2026-12-27-0.80.7-0.4-full-flow.md) |
+| 2026-12-27 | 0.80.7 | 残余清理：xproc-lock 双持锁竞态修复、解压高压缩大帧/文案/日志、客户端 LRU/请求代次/错误态、槽边界、0.4 worktree quiet archive | [2026-12-27-0.80.7-residual-cleanup.md](2026-12-27-0.80.7-residual-cleanup.md) |
+| 2026-12-27 | 0.80.6 | 健壮性挖掘：损坏/炸弹日志、尾窗 O(n²)、回收站 symlink、chunked 413/管理端乱用、客户端畸形载荷；回撤/铅笔改走官方 user-actions 槽 | [2026-12-27-0.80.6-robustness-user-actions.md](2026-12-27-0.80.6-robustness-user-actions.md) |
+| 2026-12-25 | 0.80.5 | 对齐关闭：fold 预算/正向 span、stage 幂等指纹、客户端补漏、批量恢复重执行/谱系截断/manifest 加固、端点闸覆盖合并路由、0.4 真机复核 | [2026-12-25-0.80.5-align-closure.md](2026-12-25-0.80.5-align-closure.md) |
+| 2026-12-25 | 0.80.4 | 收尾：服务端反向凭据全路径统一、客户端 4 项回归、存储 purge/预检/预留重试、CI host-contract 双宿主契约 | [2026-12-25-0.80.4-final-cleanup-ci-host.md](2026-12-25-0.80.4-final-cleanup-ci-host.md) |
+| 2026-12-25 | 0.80.3 | 剩余 P2 清理：服务端展开预算/尾窗降级/反向 pair、客户端贴条/搜索/生命周期/合并弹窗、存储回收站/管理端 | [2026-12-25-0.80.3-remaining-p2.md](2026-12-25-0.80.3-remaining-p2.md) |
+| 2026-12-25 | 0.80.2 | 工作组缺陷挖掘修复：编辑失败独立重试、面板/缓存/并发竞态、服务端 P0/P1、0.4 生命周期与工作区兼容、GitHub CI 修复 | [2026-12-25-0.80.2-bugfix-round.md](2026-12-25-0.80.2-bugfix-round.md) |
+| 2026-12-24 | 0.80.1 | 遮蔽归属三分（回滚/编辑/宿主压缩）修复面板「已回滚」计数；文案与工具死分支清理 | [2026-12-24-0.80.1-shadow-attribution.md](2026-12-24-0.80.1-shadow-attribution.md) |
+| 2026-12-24 | 0.80.0 | 独立编辑线（`/edit` + `[消息编辑]` 标记）+ 回撤贴条固定输入卡上方/官方宽度 + DSH 0.4.0-alpha.1 兼容 + 宿主契约测试基线 | [2026-12-24-0.80.0-edit-dock-compat.md](2026-12-24-0.80.0-edit-dock-compat.md) |
+| 2026-12-22 | 0.79.1 | 视觉审计（焦点环/回显/对比度）+ Node.js 性能审计（bench 闸/启动/API/CPU profile） | [2026-12-22-0.79.1-visual-perf-audit.md](2026-12-22-0.79.1-visual-perf-audit.md) |
+| 2026-12-19 | 0.79.0 | 待发送插话（pending steering）撤回入口；不改官方插件 | —（未单独归档） |
+| 2026-12-18 | 0.78.0 | 删除级联子代理 + 回收站成组恢复 + purge 标题校验修复 | —（未单独归档） |
 | 2026-12-10 | 0.75.3 | 回撤后失败回合/注入上下文残留 | [2026-12-10-0.75.3-revert-turn-chrome.md](2026-12-10-0.75.3-revert-turn-chrome.md) |
 | 2026-11-27 | 0.39.7 | 回撤/恢复/丢弃全流程 11 项 + 面板计数 | [2026-11-27-0.39.7-revert-restore.md](2026-11-27-0.39.7-revert-restore.md) |
 | 2026-11-29 | 0.40.4 | 并发写锁、部分失败可重试、回收站、frames/partial、console 0 | [2026-11-29-0.40.4-concurrency-trash.md](2026-11-29-0.40.4-concurrency-trash.md) |

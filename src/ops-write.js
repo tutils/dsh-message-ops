@@ -24,24 +24,27 @@ import {
   buildRestoreNoticeEvent,
   buildReplayEvent,
   applySurfaceReplace,
+  EDIT_OPS_MARKER,
 } from './ops-core.js'
 
 /**
- * 回撤/删除的说明文案（commit 与 tool 渲染共用）。
- * @param {'revert'|'delete'} mode 操作
+ * 回撤/删除/编辑的说明文案（commit 与 tool 渲染共用）。
+ * @param {'revert'|'delete'|'edit'} mode 操作
  * @param {number} seq 目标 seq
  * @param {{shadowedSeqs:number[]}} plan 规划结果
  * @returns {string} 说明正文
  */
 export function commitNoticeText(mode, seq, plan) {
   const n = Array.isArray(plan && plan.shadowedSeqs) ? plan.shadowedSeqs.length : 0
-  return mode === 'delete' ? `[消息删除] 已遮蔽 seq ${seq}` : `[消息回滚] 已回滚到 seq ${seq}（含）之后的 ${n} 个节点`
+  if (mode === 'delete') return `[消息删除] 已遮蔽 seq ${seq}`
+  if (mode === 'edit') return `[消息编辑] 已编辑 seq ${seq}（含）之后的 ${n} 个节点`
+  return `[消息回滚] 已回滚到 seq ${seq}（含）之后的 ${n} 个节点`
 }
 
 /**
  * 构造 commit 的语义脚本。
- * @param {{mode:'revert'|'delete', seq:number, win:{synthetic:boolean,turn:number,step:number}, plan:{startSeq:number,endSeq:number,shadowedSeqs:number[]}}} input
- * @returns {{kind:'commit', win:object, plan:object, text:string, steps:Array}} 脚本
+ * @param {{mode:'revert'|'delete'|'edit', seq:number, win:{synthetic:boolean,turn:number,step:number}, plan:{startSeq:number,endSeq:number,shadowedSeqs:number[]}}} input
+ * @returns {{kind:'commit', win:object, plan:object, text:string, opsMarker:string, steps:Array}} 脚本
  */
 export function buildCommitScript({ mode, seq, win, plan }) {
   return {
@@ -49,6 +52,7 @@ export function buildCommitScript({ mode, seq, win, plan }) {
     win,
     plan,
     text: commitNoticeText(mode, seq, plan),
+    opsMarker: mode === 'edit' ? EDIT_OPS_MARKER : 'message-ops/v1',
     steps: [
       {
         form: 'replace',
@@ -134,6 +138,7 @@ export function materializeDisk(script, { startSeq, baseTime, version = 4 }) {
           startSeq: step.startSeq,
           endSeq: step.endSeq,
           shadowedSeqs: step.shadowedSeqs,
+          opsMarker: script.opsMarker,
         })
         batch.push(event)
         markerSeq = event.seq
@@ -198,6 +203,20 @@ export function applyScriptLive(session, script, state = {}) {
   // step/start 失败时 stepOpened 已是 null，但失败前落盘的重放副本仍需记账；
   // 宿主只接受带**打开 step** 的 system/message，所以 catch 会按这个坐标重开一次。
   if (!('pendingStep' in state)) state.pendingStep = null
+  // 0.80.19：非合成窗口（会话已有打开的真实 turn/step）没有 preamble 的 step/start，
+  // stepOpened 必须从计划里的初始 step 起算 —— 否则中途失败时记账 notice 无从取得
+  // 开放 step，已落盘的重放副本不会被记账（重试会重复重放）。
+  if (
+    state.stepOpened === null &&
+    script.kind === 'restore' &&
+    script.win &&
+    script.win.synthetic === false &&
+    script.plan &&
+    script.plan.turnStep &&
+    typeof script.plan.turnStep.step === 'number'
+  ) {
+    state.stepOpened = script.plan.turnStep.step
+  }
   // 0.39.5（srv-audit D2）：postamble 被引擎拒绝时不能谎报 closed=true —— 日志会停在
   // 「turn/step 开、无闭合」，宿主下一次真实轮次后整份日志不可加载。失败明细进
   // state.closeFailures，调用方据此**不推进 turn 游标**并向上报 partial。
@@ -243,7 +262,15 @@ export function applyScriptLive(session, script, state = {}) {
     for (const step of script.steps) {
       switch (step.form) {
         case 'replace': {
-          const event = applySurfaceReplace(session, step.startSeq, step.endSeq, step.shadowedSeqs, script.text, step.turnStep)
+          const event = applySurfaceReplace(
+            session,
+            step.startSeq,
+            step.endSeq,
+            step.shadowedSeqs,
+            script.text,
+            step.turnStep,
+            script.opsMarker,
+          )
           if (event) state.emitted.push(event)
           break
         }
@@ -294,7 +321,7 @@ export function applyScriptLive(session, script, state = {}) {
     if (
       script.kind === 'restore' &&
       accountingStep === null &&
-      state.windowOpened &&
+      (state.windowOpened || (script.win && script.win.synthetic === false)) &&
       state.replayedSeqs.length > 0 &&
       !state.accountingWritten &&
       state.pendingStep

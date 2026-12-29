@@ -193,27 +193,49 @@ export function browserAuthPayload(req, secret) {
  * @returns {Promise<Buffer|null>}
  */
 export async function loadBrowserAuthSecret(credentials) {
-  if (!credentials || typeof credentials.modifyRecord !== 'function') return null
+  if (!credentials) return null
+  let modifyRecord
+  try {
+    modifyRecord = credentials.modifyRecord
+  } catch (error) {
+    console.warn(
+      '[message-ops] BrowserAuth credentials probe failed (modifyRecord access):',
+      String((error && error.message) || error),
+    )
+    return null
+  }
+  if (typeof modifyRecord !== 'function') return null
   let record
   try {
-    record = await credentials.modifyRecord(AUTH_RECORD_KEY, async () => undefined)
+    record = await modifyRecord.call(credentials, AUTH_RECORD_KEY, async () => undefined)
+  } catch (error) {
+    console.warn(
+      '[message-ops] BrowserAuth credentials probe failed (modifyRecord):',
+      String((error && error.message) || error),
+    )
+    return null
+  }
+  try {
+    if (record === undefined || record === null || typeof record !== 'object' || record.kind !== 'grant') return null
+    const payload = record.payload
+    if (!payload || typeof payload !== 'object' || payload.version !== AUTH_STORED_SECRET_VERSION) return null
+    if (typeof payload.secret !== 'string') return null
+    const secret = decodeBase64Url(payload.secret)
+    if (!secret || secret.length !== AUTH_SECRET_BYTES) return null
+    return secret
   } catch {
     return null
   }
-  if (record === undefined || record === null || typeof record !== 'object' || record.kind !== 'grant') return null
-  const payload = record.payload
-  if (!payload || typeof payload !== 'object' || payload.version !== AUTH_STORED_SECRET_VERSION) return null
-  if (typeof payload.secret !== 'string') return null
-  const secret = decodeBase64Url(payload.secret)
-  if (!secret || secret.length !== AUTH_SECRET_BYTES) return null
-  return secret
 }
 
 // 进程级 memo：secret 一次命中就终身持有（宿主 create 只在缺失时铸新记录，
 // 正常进程内不会换代）；探测失败 10s 内不重试，401 风暴不会打爆 credential 锁。
 const WEB_AUTH_RETRY_MS = 10_000
+/** 缓存 secret 校验失败后的重探测最小间隔：吸收坏 cookie 风暴，又能尽快发现宿主轮换。 */
+const WEB_AUTH_RECHECK_MS = 1_000
 let __webAuthSecret = null
 let __webAuthProbeAt = 0
+let __webAuthRecheckAt = 0
 let __webAuthProbe = null
 let __webAuthWarned = false
 
@@ -224,6 +246,7 @@ export function _setWebAuthSecret(secret) {
 export function _resetWebAuth() {
   __webAuthSecret = null
   __webAuthProbeAt = 0
+  __webAuthRecheckAt = 0
   __webAuthProbe = null
   __webAuthWarned = false
 }
@@ -299,17 +322,73 @@ export async function webAuthGate(ctx, req) {
   // 桌面端（`dsh-app://`）：宿主已在分发前验过私有凭证，这里只认载体 + 非跨站。
   // 详见上方 0.77.5 注释；浏览器 / 无凭证路径不受影响。
   if (isDesktopShellRequest(req)) return true
-  if (__webAuthSecret !== null) {
-    return browserAuthPayload(req, __webAuthSecret) !== undefined
-  }
-
   let credentials = null
   try {
     credentials = ctx && typeof ctx.get === 'function' ? ctx.get('credentials') : null
   } catch {
     /* legacy ctx */
   }
-  if (!credentials || typeof credentials.modifyRecord !== 'function') return true
+
+  if (__webAuthSecret !== null) {
+    if (browserAuthPayload(req, __webAuthSecret) !== undefined) return true
+    // 缓存 secret 不匹配：宿主可能轮换了 browser-session secret。限频单飞重探测，
+    // 命中新 secret 立即替换缓存；探测失败/无 credentials 时保持 fail-closed。
+    if (!credentials) return false
+    let modifyRecord
+    try {
+      modifyRecord = credentials.modifyRecord
+    } catch {
+      return false
+    }
+    if (typeof modifyRecord !== 'function') return false
+    const now = Date.now()
+    if (__webAuthProbe === null && now - __webAuthRecheckAt >= WEB_AUTH_RECHECK_MS) {
+      __webAuthRecheckAt = now
+      __webAuthProbe = loadBrowserAuthSecret(credentials)
+        .then(
+          secret => {
+            // 探测失败（null）不保留旧 secret（fail-closed），同时记入冷路径的 10s
+            // 负缓存时间：否则下一次请求立刻再触发一次 credentials 读取。
+            if (secret === null) __webAuthProbeAt = Date.now()
+            else __webAuthProbeAt = 0
+            __webAuthSecret = secret
+            return secret
+          },
+          () => {
+            __webAuthProbeAt = Date.now()
+            __webAuthSecret = null
+            return null
+          },
+        )
+        .finally(() => {
+          __webAuthProbe = null
+        })
+    }
+    if (__webAuthProbe === null) return false
+    let fresh
+    try {
+      fresh = await __webAuthProbe
+    } catch {
+      return false
+    }
+    return fresh !== null && browserAuthPayload(req, fresh) !== undefined
+  }
+
+  if (!credentials) return true
+  let modifyRecord
+  try {
+    modifyRecord = credentials.modifyRecord
+  } catch (error) {
+    if (!__webAuthWarned) {
+      __webAuthWarned = true
+      console.warn(
+        '[message-ops] BrowserAuth 鉴权已启用但 credentials.modifyRecord 不可访问——GET 鉴权 fail-closed:',
+        String((error && error.message) || error),
+      )
+    }
+    return false
+  }
+  if (typeof modifyRecord !== 'function') return true
 
   const now = Date.now()
   if (__webAuthProbe === null && now - __webAuthProbeAt >= WEB_AUTH_RETRY_MS) {
@@ -332,6 +411,18 @@ export async function webAuthGate(ctx, req) {
   }
 
   if (__webAuthProbe === null) return false
-  const secret = await __webAuthProbe
+  let secret
+  try {
+    secret = await __webAuthProbe
+  } catch (error) {
+    if (!__webAuthWarned) {
+      __webAuthWarned = true
+      console.warn(
+        '[message-ops] BrowserAuth secret probe rejected——GET 鉴权 fail-closed:',
+        String((error && error.message) || error),
+      )
+    }
+    return false
+  }
   return secret !== null && browserAuthPayload(req, secret) !== undefined
 }

@@ -1,7 +1,7 @@
 # @240xu/dsh-message-ops
 
 DSH web 插件：**消息回滚 + 删除 + 恢复**。只补 dsh 官方**没有**的能力：
-回滚到任意消息、只删一条、恢复、从用户消息分叉（opencode before 语义）、编辑并重发、整条会话移入回收站。
+回滚到任意消息、只删一条、恢复、从用户消息分叉（opencode before 语义）、编辑并重新发送（独立编辑线）、整条会话移入回收站。
 （Markdown 导出不重复实现 —— 用官方 `/api/session.export`。）
 
 ## 快速安装（10 秒）
@@ -9,7 +9,7 @@ DSH web 插件：**消息回滚 + 删除 + 恢复**。只补 dsh 官方**没有*
 **一条命令装好；全新安装 DSH 0.3.0-rc.1 实测热加载；从 ≤0.76 升级需重启一次（见下）。** 复制这一行到终端（`--profile` 按实际填：Web 端 `web`，桌面端 `desktop`）：
 
 ```sh
-dsh plugin --profile web add @240xu/dsh-message-ops@0.78.1
+dsh plugin --profile web add @240xu/dsh-message-ops@0.80.28
 ```
 
 装完先刷新页面；若设置页或 `/api/message-ops/session/trash` 仍未出现，再重启 DSH 进程
@@ -32,7 +32,7 @@ dsh --profile web --dump-config | grep "^# ==" | grep -i message-ops
 
 | 位置 | 用途 |
 | --- | --- |
-| 会话头部 **Message ops** 按钮 | 消息面板：回滚到任意消息 / 只删一条 / 恢复 / 编辑并重发 / 回收站 |
+| 会话头部 **Message ops** 按钮 | 消息面板：回滚到任意消息 / 只删一条 / 从用户消息分叉 / 搜索 / 回收站（恢复入口在输入框上方贴条） |
 | 面板回收站 Tab / 浮层胶囊 | 回收站（恢复 / 永久删除 / 一键清空） |
 | 设置 → **会话管理** | 全部/归档会话列表、搜索、归档/移出归档、批量删除、目录与文件管理 |
 
@@ -50,15 +50,16 @@ dsh --profile web --dump-config | grep "^# ==" | grep -i message-ops
 
 ## 版本要点
 
-> **最新版本 0.78.1**：合并两条自 0.77.4 分叉的线 —— 上游 **0.78.0 删除级联子代理**
-> （删除会话连带清理 `origin='subagent'` 后代，回收站按组恢复）+ 本 fork **0.77.5 桌面端
-> （`dsh-app://`）撤销 401 修复**；一个 npm 包安装全部入口（消息操作 + 会话管理 + 侧栏删除）；
+> **最新版本 0.80.28**：同步上游 0.80.27（0.79.0–0.80.27 的独立编辑线、回撤贴条、待发送插话撤回、
+> 遮蔽归属、DSH 0.4 兼容与并发/安全加固），并保留本 fork **0.77.5 桌面端（`dsh-app://`）撤销 401 修复**；
+> 一个 npm 包安装全部入口（消息操作 + 会话管理 + 侧栏删除）。
 > 回撤后失败回合、动作栏和「已注入上下文」不残留。修复见
 > [验证报告](docs/verification/2026-12-10-0.75.3-revert-turn-chrome.md)。
-> 兼容 **DSH 0.2.2-rc.5 / 0.2.3-alpha.x / 0.3.0-alpha.1 / 0.3.0-rc.1**，已在四线上实测，
-> 见 [跨版本兼容性报告](docs/verification/2026-12-12-0.2.2-rc.5-compat.md)；
+> 兼容 **DSH 0.2.2-rc.5 / 0.2.3-alpha.x / 0.3.0-alpha.1 / 0.3.0-rc.3 / 0.4.0-alpha.1**，
+> 见 [跨版本兼容性报告](docs/verification/2026-12-12-0.2.2-rc.5-compat.md) 与
+> [0.80.27 验证报告](docs/verification/2026-12-29-0.80.27-review-fixes.md)；
 > 0.77.5 另在 **0.3.0-rc.2 Desktop** 上做了修复验证。
-> 版本摘要按版本倒序 → [0.78.1](#0781-变更摘要) · [0.78.0](#0780-变更摘要) · [0.77.5](#0775-变更摘要) · [0.77.4](#0774-变更摘要) · [0.77.3](#0773-变更摘要) · [0.77.1](#0771-变更摘要) · [0.77.0](#0770-变更摘要) · [0.76.1](#0761-变更摘要) · [0.76.0](#0760-变更摘要) · [0.75.5](#0755-变更摘要) · [0.75.4](#0754-变更摘要) · [0.75.3](#0753-变更摘要)。
+> 版本摘要按版本倒序 → [0.80.28](#08028-变更摘要) · [0.80.27](#08027-变更摘要) · [0.80.26](#08026-变更摘要) · [0.80.25](#08025-变更摘要) · [0.80.24](#08024-变更摘要) · [0.80.23](#08023-变更摘要) · [0.80.22](#08022-变更摘要) · [0.80.21](#08021-变更摘要) · [0.80.20](#08020-变更摘要) · [0.80.19](#08019-变更摘要) · [0.80.18](#08018-变更摘要) · [0.80.17](#08017-变更摘要) · [0.80.16](#08016-变更摘要) · [0.80.15](#08015-变更摘要) · [0.80.14](#08014-变更摘要) · [0.80.13](#08013-变更摘要) · [0.80.12](#08012-变更摘要) · [0.80.11](#08011-变更摘要) · [0.80.10](#08010-变更摘要) · [0.80.9](#0809-变更摘要) · [0.80.8](#0808-变更摘要) · [0.80.7](#0807-变更摘要) · [0.80.6](#0806-变更摘要) · [0.80.5](#0805-变更摘要) · [0.80.4](#0804-变更摘要) · [0.80.3](#0803-变更摘要) · [0.80.2](#0802-变更摘要) · [0.80.1](#0801-变更摘要) · [0.80.0](#0800-变更摘要) · [0.79.1](#0791-变更摘要) · [0.79.0](#0790-变更摘要) · [0.78.1](#0781-变更摘要) · [0.78.0](#0780-变更摘要) · [0.77.5](#0775-变更摘要) · [0.77.4](#0774-变更摘要) · [0.77.3](#0773-变更摘要) · [0.77.1](#0771-变更摘要) · [0.77.0](#0770-变更摘要) · [0.76.1](#0761-变更摘要) · [0.76.0](#0760-变更摘要) · [0.75.5](#0755-变更摘要) · [0.75.4](#0754-变更摘要) · [0.75.3](#0753-变更摘要)。
 >
 > **0.9.0 是破坏性变更**：移除了本插件的**磁盘分支实现**与 **Markdown 导出**。
 > 两者 dsh 官方都已有（`session/fork` 与 `/api/session.export`），详见下方「为什么不重复造轮子」。
@@ -123,15 +124,25 @@ dsh --profile web --dump-config | grep "^# ==" | grep -i message-ops
 
 ## 用法
 
-- **会话头部**的 `Message ops` 按钮 → 右侧 `OpsPanel` 抽屉（消息 / 回收站双 tab）；
-  旧 `OpsDialog` 仅 `window.__MOPS_LEGACY_DIALOG === true` 时回退
-- **助手消息** hover 行的 `Revert to here` / `Quote to composer`
-- **用户消息** hover 行的 `Revert to here` / `Fork from here`（同一动作行，见下）
-- **输入框上方的回撤贴条**：展开后可逐条 `Restore`（消息级恢复入口）
-- **侧栏会话行**的 `...` 菜单
+- **会话头部**的 `Message ops` 按钮 → 右侧 `OpsPanel` 抽屉（消息 / 回收站双 tab）
+- **用户消息**动作行：回撤、编辑并重新发送（笔，独立编辑线，见下）。0.80.6 起优先由官方
+  `conversation.chat.user-actions` 槽渲染（回撤 → 铅笔，位于 Copy 与 Branch 之间）；旧宿主无槽或槽不可用时
+  回落到官方动作行内的受控 DOM 注入，两者去重不重复
+- **输入框正上方的回撤贴条**：展开后可逐条 `Restore`（消息级恢复入口）；固定在所有 dock
+  最下方、紧贴输入卡上方
+- **待发送插话（pending steering）气泡**：运行中插话可一键撤回
+- **侧栏会话行**的 `...` 菜单：归档 / 删除会话
 
-面板流程：**选一条消息 → 回滚 / 仅删除 / 编辑并重发 / 分叉 → 破坏性操作二次确认**；
+面板流程：**选一条消息 → 回滚 / 仅删除 / 从此条分叉 → 破坏性操作二次确认**；
 整会话删除走面板底部按钮（输入会话标题确认）或「设置 → 会话管理」（批量/永久删除，勾选确认）。
+
+**编辑（笔）是独立线（0.80.0）**：就地编辑并「保存并发送」调用 `POST /api/message-ops/edit`
+写入独立编辑标记（`[消息编辑]`、`opsMarker:'message-ops/edit/v1'`），替换该条及其后可见消息，
+再经官方 `sessions.using(...).prompt(..., 'queue')` 发出改后文本。它不进回撤 dock、不计面板
+「已回滚」（被编辑替换的行显示「已编辑替换」）、不可被 `/restore` 恢复；旧版本写下的回撤标记
+仍按回撤处理、可正常恢复。原文仍保留在本地会话文件，但界面不提供恢复。官方 prompt 被拒时
+不会把文本放回输入框，而是在页面底部显示独立重试条（「重试发送 / 放弃发送」；重试只重发、
+不再次写入编辑）。
 
 ### 0.12.0 · 动作收敛到用户消息（opencode 对齐）
 
@@ -179,11 +190,10 @@ dsh --profile web --dump-config | grep "^# ==" | grep -i message-ops
    是因为 fork 出来的会话**还没挂载**，此刻 `inputActions` 仍绑在源会话上；宿主挂载
    新会话时会用 `readConversationDraft(sessionId)` 从同一键初始化编辑器
    （`dsh-client-ui-conversation:4539-4554`，`parseStoredDraft` 接受字符串形态的 draft）。
-4. **面板里直接「编辑并重发」。** 不自己复刻输入框（那会分叉草稿/附件/引用/斜杠
-   命令/提交状态机一整套行为），而是把原文交回官方编辑器：`setDraft(text)` →
-   `persistDraft()`（不落盘会被紧随的 `openSession` 用旧草稿覆盖，0.11.3 已踩过）→
-   关面板。改完直接回车发出，等价于 opencode 的「回撤 → 原文回 composer」，区别是
-   我们不预先回撤，发不发由用户决定。
+4. **编辑（笔）走独立编辑线。** 就地编辑框 → `POST /api/message-ops/edit` 写入独立编辑
+   标记（`[消息编辑]` / `opsMarker:'message-ops/edit/v1'`）→ 官方
+   `sessions.using(...).prompt(...,'queue')` 发出改后文本；不借用回退标记、主路径不经过
+   composer（仅失败回退走草稿），原文仍保留在本地会话文件但界面不提供恢复。
 
 ## 安装细节（为什么必须用 dsh plugin，不要用 npm）
 
@@ -197,7 +207,7 @@ zstd 压缩走 `zlib.zstdCompressSync`，需 **Node ≥ 23.5**，Termux 与 Wind
 
 ```sh
 # 正确：--profile 必须写在子命令 add 之前；推荐写确切版本
-dsh plugin --profile web add @240xu/dsh-message-ops@0.78.1
+dsh plugin --profile web add @240xu/dsh-message-ops@0.80.28
 
 # Windows / 本地目录：用绝对路径（dsh 会写成 link:；不要沿用 npm 留下的 file: 写法）
 dsh plugin --profile web add C:/path/to/dsh-message-ops
@@ -271,7 +281,7 @@ dsh plugin --profile web install
 
 # 5) 已装过的包必须先 remove 再 add —— install 和重复 add 都不会把它加回 bundles
 dsh plugin --profile web remove @240xu/dsh-message-ops
-dsh plugin --profile web add @240xu/dsh-message-ops@0.78.1
+dsh plugin --profile web add @240xu/dsh-message-ops@0.80.28
 ```
 
 **第 5 步不能省。** 实测 `dsh plugin install` 之后 bundles 仍是
@@ -338,30 +348,45 @@ dsh plugin --profile web add @240xu/dsh-message-ops@0.78.1
   实测一条 131MB（解压 1.0GB）的真实会话：全量读要 **26.8s / RSS 2.1GB**；
   尾窗冷读 **0.58s / +56MB**，命中缓存 **3–5ms / +0MB**，`/text` 命中 **1.9ms**。
   确实要完整处理这种会话，先把 `maxLogBytes` 放宽（或 /compact、导出后再用）。
+- **回收站归档墓碑（0.80.7）**：回收站删除 / 级联预归档 / live pending-move 只把归档集
+  当可见性墓碑。registry 具备 `requireState`/`setState` 时执行 **quiet archive**：按官方
+  `archiveSession` 语义做 `workspace/session-activity` 活动检查、用宿主认识的 id 拼写写入
+  `archivedSessionIds`、清 pin、串行经 `enqueueOperation` + `setState` 落盘，但**不派发**
+  `workspace/session-archived`；因此 0.4 `WorktreeReclamation`（默认 `retainOnArchive=false`）
+  不会在回收站删除/恢复时删除会话 worktree（目录与分支保留）。恢复走 `unarchiveSession`
+  并按清单恢复 pin；用户主动归档（`/session-manager/api/archive`）仍走官方 `archiveSession`，
+  保留官方清理语义。registry 缺原语时回退 `archiveSession`（0.3 老宿主兼容）。
+- **资源与并发契约（0.80.6–0.80.7）**：解压帧上限
+  `min(512MB, max(16MB, 压缩帧×64))`，仅当内容以 `{` 开头的 NDJSON 且未到 512MB 硬上限时允许二次解压，
+  炸弹仍 409；尾窗帧链定位复用失败起点（尾部垃圾不再 O(n²)），超大会话只读尾窗只回最近内容并带
+  `partial*`；跨进程写锁用独占 `<lock>.steal` 声明避免陈旧锁抢占双持，残留按死 pid/租约回收；
+  chunked 超大请求体会先排空剩余流再返回 413（不 ECONNRESET），管理端畸形 URL/非对象 JSON 400。
 
 ## 端点
 
 | 方法 | 路径 | 说明 |
 |---|---|---|
-| GET  | `/api/message-ops/messages?sessionId=<id>&since=` | 消息级列表（磁盘真相 + 可见性标注 + running 状态）。顶层：`ok/session/running/runningSource/total/visibleCount/shadowedCount/markerCount/turnEndSeq/messages/derivedFrom/frames/logBytes`，以及 0.66.0 起的 `stage`（待提交动作摘要，`null` = 没有）、`stageSupported`（服务端能力标记：客户端据此决定走「先 stage 再提交」还是直接写）；`logBytes` 用于客户端按日志大小放大写超时；行：`seq/type/role/id/marker/snippet/fullText/range/sourceKind/replayed/replayedFrom/restoresSeq/time/turn/syntheticTurn/step/turnStartSeq/visible/shadowed`（marker 行另有 `restoreComplete/committed/superseded/pendingTurns`）。`&view=compact`（**大小写不敏感**）只回 `seq/role/snippet/time/visible/shadowed/turnStartSeq/id/marker/range/restoreComplete/committed/superseded/replayed/replayedFrom`。**增量协议**（`&since=<cursor>` 可省略，省略 = 全量）：`cursor` = 该次派生看到的**日志最大事件 seq**（含 `turn/*` 等非消息事件，**不是**「最后一条消息的 seq」）。带 `since` 时只回 `seq > since` 的行并回新 `cursor`；`full:true` 表示 `messages` 是**全量**（首次请求 / 回滚·恢复·宿主重写·compaction 等**非追加变更** / 无法验证游标时出现，客户端必须整表替换而不是追加）；`cursor:null` 表示本次派生不可增量续传（超大会话的只读尾窗），客户端必须丢弃旧游标。非法 `since`（非整数 / 负数 / 超出安全整数）→ `400 invalid since`；会话不存在 → `404` |
-| GET  | `/api/message-ops/search?sessionId=<id>&q=&role=&limit=` | 服务端检索（**超大会话**只在只读尾窗内检索，响应带 `partial/partialReason/partialWindowBytes/partialFromSeq`；窗口外的命中查不到，调用方必须据此判断「不是全库没有」）：匹配**消息行（含已回滚行，结果带 `shadowed:true`）**、marker 文案、`[tool] <name>` 摘要；**不含** tool/result 正文。`role` 限 `user/assistant/system/tool`；`limit` 默认 50、夹取 1–100；`total` 为过滤后命中总数，`truncated=true` 表示还有更多。返回 query 对齐片段（小写化改变长度的字符也保证片段含命中词），结果行带 `replayed/replayedFrom` |
+| GET  | `/api/message-ops/messages?sessionId=<id>&since=` | 消息级列表（磁盘真相 + 可见性标注 + running 状态）。顶层：`ok/session/running/runningSource/total/visibleCount/shadowedCount/editShadowedCount/hostShadowedCount/markerCount/turnEndSeq/messages/derivedFrom/frames/logBytes`（`shadowedCount` 只计回退/删除标记遮蔽（own），`editShadowedCount` 计编辑替换，`hostShadowedCount` 计宿主压缩/系统重写；三者按 `messages` 全行统计，含 system 行；行上 `shadowed` 仍为任一 replace 遮蔽，`ownShadowed`/`editShadowed` 互斥且 edit 优先，宿主压缩由 `shadowed && !editShadowed && !ownShadowed` 推导），以及 0.66.0 起的 `stage`（待提交动作摘要，`null` = 没有）、`stageSupported`（服务端能力标记：客户端据此决定走「先 stage 再提交」还是直接写）；`logBytes` 用于客户端按日志大小放大写超时；行：`seq/type/role/id/marker/snippet/fullText/range/sourceKind/replayed/replayedFrom/restoresSeq/time/turn/syntheticTurn/step/turnStartSeq/visible/shadowed/editShadowed/ownShadowed`（marker 行另有 `restoreComplete/committed/superseded/pendingTurns`；0.80.0 编辑标记行 `marker:false`、`editMarker:true`）。`&view=compact`（**大小写不敏感**）只回 `seq/role/snippet/time/visible/shadowed/editShadowed/ownShadowed/turnStartSeq/id/marker/editMarker/range/restoreComplete/committed/superseded/replayed/replayedFrom`。**增量协议**（`&since=<cursor>` 可省略，省略 = 全量）：`cursor` = 该次派生看到的**日志最大事件 seq**（含 `turn/*` 等非消息事件，**不是**「最后一条消息的 seq」）。带 `since` 时只回 `seq > since` 的行并回新 `cursor`；`full:true` 表示 `messages` 是**全量**（首次请求 / 回滚·恢复·宿主重写·compaction 等**非追加变更** / 无法验证游标时出现，客户端必须整表替换而不是追加）；`cursor:null` 表示本次派生不可增量续传（超大会话的只读尾窗），客户端必须丢弃旧游标。非法 `since`（非整数 / 负数 / 超出安全整数）→ `400 invalid since`；会话不存在 → `404` |
+| GET  | `/api/message-ops/search?sessionId=<id>&q=&role=&limit=` | 服务端检索（**超大会话**只在只读尾窗内检索，响应带 `partial/partialReason/partialWindowBytes/partialFromSeq`；窗口外的命中查不到，调用方必须据此判断「不是全库没有」）：匹配**消息行（含已回滚行，结果带 `shadowed:true`）**、marker 文案、`[tool] <name>` 摘要；**不含** tool/result 正文。`role` 限 `user/assistant/system/tool`；`limit` 默认 50、夹取 1–100；`total` 为过滤后命中总数，`truncated=true` 表示还有更多。返回 query 对齐片段（小写化改变长度的字符也保证片段含命中词），结果行带 `replayed/replayedFrom`（0.80.0 起还带 `editMarker/editShadowed`；0.80.1 起还带 `ownShadowed`） |
 | GET  | `/api/message-ops/text?sessionId=<id>&seq=` | 单条消息全文（引用/铅笔按需取）。`seq` 必须是安全整数且 ≥1（`0` 是日志头哨兵 → 404），返回 `{ok,seq,text}`。**超大会话**（磁盘路径 + 超过 `maxLogBytes`）：`seq` 落在只读尾窗内 → `200` 且带 `partial:true/partialFromSeq`（`text` 与全量读取逐字节一致）；窗口外/窗口内非消息行 → `413` 并写明窗口起点（不是 404 —— 别让调用方以为消息不存在） |
 | GET  | `/api/message-ops/session/trash` | 回收站列表（自动清理过期条目） |
 | POST | `/api/message-ops/revert`  | `{sessionId, seq}` 回滚到该条（含） |
+| POST | `/api/message-ops/edit`    | `{sessionId, seq}` 独立编辑：写入 `[消息编辑]` 编辑标记（`opsMarker:'message-ops/edit/v1'`）替换该条及其后可见消息；不进回退/恢复体系（`/restore` 对它 409），客户端随后用官方 prompt 发出改后文本 |
 | POST | `/api/message-ops/delete`  | `{sessionId, seq}` 仅遮蔽该条 |
-| POST | `/api/message-ops/restore` | `{sessionId, seq, upToSeq?}` 回滚恢复：`seq` 为某次 revert/delete **标记事件**的 seq（不是消息 seq）；`upToSeq` 指定只恢复到某一轮（贴条按轮恢复用它），省略=恢复该标记下所有待恢复轮 |
+| POST | `/api/message-ops/restore` | `{sessionId, seq, upToSeq?}` 回滚恢复：`seq` 为某次 revert/delete **标记事件**的 seq（不是消息 seq）；`upToSeq` 指定只恢复到某一轮（贴条按轮恢复用它），省略=恢复该标记下所有待恢复轮；编辑标记（`[消息编辑]`）不可恢复（409） |
 | POST | `/api/message-ops/stage` | `{sessionId, kind: revert\|delete\|restore, seq, upToSeq?}` 只写**待提交动作**元数据（`<DSH_HOME>/message-ops/stage/<id>.json`，不读日志、~1ms）；界面据此立即隐藏行。已有 stage 时覆盖 |
 | GET | `/api/message-ops/stage/state` | `?sessionId=` 只读：当前待提交动作摘要（`kind/seq/upToSeq/createdAt/commitAt/expiresAt`），无则 `stage:null` |
 | POST | `/api/message-ops/stage/commit` | `{sessionId}` 提交：真正写 marker/replay，返回与 `/revert`、`/delete`、`/restore` 同形（含 `shadowedSeqs`/`cursor`）；成功后清除 stage，失败保留以便重试（404 = 没有 stage） |
 | POST | `/api/message-ops/stage/cancel` | `{sessionId}` 撤销（= opencode 的 `/redo`）：只删 stage 文件，日志零改动；返回 `{cancelled}`（无 stage 时 `false`） |
 | GET | `/api/message-ops/prefs` | 只读：界面偏好（`trashLocation`: `settings`/`sidebar`/`floating`），默认 `settings` |
 | POST | `/api/message-ops/prefs` | `{trashLocation}` 保存回收站入口显示位置（原子写偏好文件；非法值 400） |
-| POST | `/api/message-ops/session/delete` | `{sessionId, confirmTitle, mode?}` 整会话删除：`mode:'trash'`（缺省）移入回收站（7 天保留）；`mode:'purge'` **永久删除**（不进回收站、当场彻底、live 会话也不需要重启宿主 —— 先 flush 再摘除内存 store，然后删目录/投影/工作区记账并重扫两轮）。**默认连带删除 `origin='subagent'` 的子代理后代**（深先，回收站条目带 `cascadeOf`；fork 独立会话不连带；子代理运行中 409 且不改动任何东西），响应带 `cascaded` 列表。`confirmTitle` 必须等于面板 `/messages` 给出的会话标题；运行中 409；`mode` 非法 400；宿主不支持摘除时返回 `degraded:'detach-unavailable'` 并改为移入回收站 |
+| POST | `/api/message-ops/session/delete` | `{sessionId, confirmTitle, mode?}` 整会话删除：`mode:'trash'`（缺省）移入回收站（7 天保留）；`mode:'purge'` **永久删除**（不进回收站、当场彻底、live 会话也不需要重启宿主 —— 先 flush 再摘除内存 store，然后删目录/投影/工作区记账并重扫两轮）。**默认连带删除 `origin='subagent'` 的子代理后代**（深先，回收站条目带 `cascadeOf`；fork 独立会话不连带；子代理运行中 409 且不改动任何东西），响应带 `cascaded` 列表。`confirmTitle` 必须等于面板 `/messages` 给出的会话标题（仅 live、尚未落盘且无投影行时允许按 sessionId 确认，仍校验标题）；运行中 409；`mode` 非法 400；宿主不支持摘除时返回 `degraded:'detach-unavailable'` 并改为移入回收站；子代理已删后根失败/降级时错误或 warnings 会点名 `previously purged subagent session(s) were permanently removed before the failure: ...`。0.4 `reserveDeletion` 冲突时返回 409 `session-writer-held`（live 视图可能已摘除、文件未动，需重新打开会话） |
 | POST | `/api/message-ops/session/restore` | `{trashId}` 从回收站恢复目录与投影/工作区元数据 |
 | POST | `/api/message-ops/session/purge-all` | `{confirm: true, force?}` **一键清空回收站**：`confirm` 必须为 `true`（缺 → 400）；逐条部分成功，返回 `{total, purged[], deferred[], forced[], failed[]}`；`deferred` = 会话仍被宿主加载、重启后自动删；`force:true` 连这些也立即删；超过 500 条 → 413 |
 | POST | `/api/message-ops/session/restore-batch` | `{trashIds: [...]}` **批量还原**：按 `cascadeOf` 把「根在前、后代在后」排序后逐条恢复，逐条部分成功（缺失/损坏条目只进 `failed`），上限 500 → 413 |
-| POST | `/api/message-ops/session/delete-batch` | `{items: [{sessionId, expectedTitle}], cascade?}` **批量删除**：逐条串行、部分成功（单条失败不影响其它），返回 `{results[], summary}`；`cascade`（默认 true）连带 `origin='subagent'` 后代（深先），fork 会话不连带但会在 `kind:'note'` 里点名；`mode:'purge'` 时逐条永久删除（级联子会话同模式）；上限 200 条 → 413 |
-| POST | `/api/message-ops/session/purge` | `{trashId}` 永久删除（唯一 destructive 操作） |
+| POST | `/api/message-ops/session/delete-batch` | `{items: [{sessionId, expectedTitle}], cascade?}` **批量删除**：逐条串行、部分成功（单条失败不影响其它），返回 `{results[], summary}`；`summary` 按**请求项终态**计数：`total`、`deleted`（含经级联被删/延后的请求项）、`deferred`（`deleted` 子集）、`failed`（每请求项最多一次）、`skipped`、`degraded`（单列且不计 `deleted`，满足 `deleted + failed + skipped + degraded = total`），后代单列 `cascaded`/`descendantFailed`/`forks`/`rewinds`/`sides`；`cascade`（默认 true）连带 `origin='subagent'` 后代（深先），非 subagent 子会话不连带（`origin:'rewind'/'side'` 分别归 `rewinds`/`sides`，不再算 fork）；`kind:'note'` 行带 `rewinds`/`sides`，`kind:'warning'` 可含 `lineage-depth-truncated`（含谱系深度与 `MAX_SCAN_SESSIONS=5000` 扫描上限截断）/`subagent-already-gone`/`subagent-restored-after-root-failure`/`subagent-restore-failed`，结果行可带 `warnings`；根失败恢复的请求子代理不再计 `skipped`，按自身 `expectedTitle` 重新执行并计入 `deleted` 或 `failed`（其警告行保留）；`mode:'purge'` 时逐条永久删除（级联子会话同模式），根失败/降级会在错误/警告列出已永久删除子代理；上限 200 条 → 413 |
+| POST | `/api/message-ops/session/purge` | `{trashId}` 永久删除（唯一 destructive 操作）；旧版 `state:'pending-move'` 清单（省略 `dirs`）按合法 `sessionId` 从 sessions 根定位，多目录歧义仍 409；损坏条目尽量恢复 sessionId 后清理宿主元数据并保留 warning；corrupt `pending-move` 条目 purge 返回 409 并保留条目/文件（说明文件未搬入回收站）；无载荷 corrupt 条目 purge 在 warnings 说明 sessions 文件保留；回收站 manifest 的 `<project>`/session 段须非空、非 `.`/`..`、无 NUL/控制字符、≤255 bytes，非法归 corrupt |
+| POST | `/session-manager/api` | 合并的会话管理器端点（原 `dsh-session-manager`）：方法写在路径末尾 `/session-manager/api/<method>`，按 `API_METHODS` 白名单分发（非 POST → 405，未知方法 → 404），请求体为 JSON。方法：`list`（全部会话行）、`details`（单会话快照）、`archive`/`unarchive`（工作区归档集）、`delete`（共享删除实现）、`delete-file`（删除一个产出文件）、`open-folder`（在系统文件管理器打开记录目录）、`folder-path`（记录目录路径）、`session-file-path`（日志文件精确路径）、`agent-tools`（可选 agent 工具开关状态）、`set-agent-tool`（启用/禁用一个可选 agent 工具） |
 
 ### 0.11.5 · restore 进度落盘 + `turnAligned` 可观测
 
@@ -519,6 +544,10 @@ dsh plugin --profile web add @240xu/dsh-message-ops@0.78.1
 | `revert` | 回滚到该条（含）：surface replace 遮蔽其后内容 | `POST /revert` |
 | `delete` | 仅遮蔽该条 | `POST /delete` |
 | `restore` | 恢复某次回滚（`seq` = **标记事件**的 seq，不是消息 seq；可选 `upToSeq` 按轮） | `POST /restore` |
+
+> 工具**不提供 `edit` action**：独立编辑线需要客户端在写入编辑标记后调用官方
+> `sessions.using(...).prompt(...,'queue')` 发出改后文本；工具只写标记不发消息会留下
+> 「旧消息被替换但没有新消息」的半成品语义，因此编辑仅由 UI/HTTP 入口发起。
 
 参数：`sessionId`（必填）、`seq`、`query`、`limit`、`upToSeq`。工具与 HTTP 路由共用同一套
 核心逻辑（`src/ops-core.js`、`opsList/opsSearch/opsText/opsCommit/opsRestore`），行为与错误
@@ -1950,7 +1979,7 @@ src/client/
   10-i18n.js        zh / en 字典
   20-host-state.js  locale / sessions / inputActions / __t / 面板样式
   30-panel.js       操作面板（1279 行，最大一块）
-  40-edit.js        编辑并重发的官方发送面 + 编排
+  40-edit.js        独立编辑线的官方发送面 + 编排
   50-inline-edit.js 就地编辑
   60-session.js     分叉 / 草稿 / safeOpenSession / 通知
   70-revert.js      回撤目标 + 恢复贴条
@@ -2341,6 +2370,692 @@ Node 22/24 上跑 20k 事件档并设 200ms 宽松上限（本地 revert 批 1.5
 | `exposeSessionDeleteTool` | `false` | 是否向模型注册 `workbench_session_delete` 工具（0.77.1 起；默认关闭） |
 | `stageCommitDelayMs` | 10000 | 待提交回撤的**自动提交**延迟（0–120000；**0 = 不自动提交**，只靠「立即提交」按钮与发消息前的 `agent/pre-step`） |
 
+## 0.80.28 变更摘要
+
+- **同步上游 0.80.27 到本 fork**：取上游 0.79.0–0.80.27 的全部改动（独立编辑线与回撤贴条、
+  待发送插话撤回、遮蔽归属、DSH 0.4 兼容、存储/回收站/并发与安全加固、CI 宿主契约），
+  并保留本 fork 0.77.5 的桌面端（`dsh-app://`）凭证围栏修复（上游未包含）。
+- 合并冲突处理：`src/auth.js` 的 `webAuthGate` 取上游 0.80.27 实现（缓存 secret 失配时
+  限频单飞重探测 + fail-closed），在最前面保留桌面壳放行分支；`src/index.js` 的 `fence`
+  保留桌面壳 401 放行并采用上游 `earlyRejectHeaders`；`package.json` 版本 0.80.28，
+  引擎/peer 依赖范围取上游（含 DSH 0.4）。行为由两边测试共同覆盖
+  （`test/web-auth-gate.test.js` + 上游新增用例）。
+- 升级：宿主侧改动不支持热加载，`dsh plugin remove` + `add` 后重启 DSH 一次。
+
+## 0.80.27 变更摘要
+
+- **审查修复 · 回收站路径校验**：`sessionsPathEscapeProblem` 的包含判断由 `rel.startsWith('..')` 改为
+  `rel === '..' || rel.startsWith('..' + path.sep) || path.isAbsolute(rel)`，根内 `..proj-iso27` 这类合法 project slug
+  不再被误判逃逸；已存在目标除 symlink 外要求 `isDirectory()`，普通文件/FIFO 目标在 purge/restore 返回 409、文件/条目
+  保留。`restoreTrashUnderLock` 已存在正常目录仍走原 `session directory already exists` 409。新增
+  `session-trash-review-0.80.27.test.js`（4 条：pending purge 普通文件 409、`..proj` slug 正常 purge、restore 目标
+  symlink/dangling symlink 409；`iso-st27-` 登记 cleaner）。TOCTOU（lstat 检查后 rename/rmSync 前替换父链）仍为
+  已知残余，需目录 fd/openat2 才能彻底封死。
+- **审查修复 · manager 批量刷新窗口**：`runBatches` 把 `await reload()` 移入 `try` 块（循环之后、finally 之前），
+  单在途保护覆盖批量 API 与尾部 `/list` 刷新；刷新期间 `busy` 保持 `archiving`/`deleting`（按钮/确认弹窗保持禁用），
+  完成后才清 selected/confirm/ack、显示 `batchResult` notice 并释放 pending；卸载/abort 仍跳过 reload 且不写挂载状态。
+  新增 `client-bulk-27.test.js`（1 条：刷新挂起时保持「归档中…」禁用、不发第二批；刷新完成后恢复可操作）。
+- 更新 0.80.26 报告措辞（父链 symlink/非目录或目标 symlink；目标非目录由 0.80.27 补强）。
+- 集成全量待验证/发布后见 0.80.27 验证报告。
+
+## 0.80.26 变更摘要
+
+- **回收站/删除 symlink 逃逸（安全）**：`restoreTrash` 只校验回收站内 data 目录、未校验 `sessions/<slug>` 父链，沿父级
+  symlink 可把恢复目录 rename 写穿到 sessions 根外；`purgeTrash(pending-move)`/`purgeExpiredEntry`/`sweepDeferredPurges`
+  仅字符串校验目标，`rmSync` 沿 `sessions/<slug>` symlink 递归删除外部目录。修复：`session-trash.js` 新增
+  `sessionsPathEscapeProblem()` 校验 sessions 根/父链真实目录/目标非 symlink，`pendingMovePurgeTargets` 发现 symlink/
+  非目录抛 409（无绝对路径；purgeTrash 保留条目，过期/启动清扫捕获保留），`restoreTrashUnderLock` 恢复前校验父链与
+  lstat 目标（dangling symlink 也 409）。新增 `session-trash-symlink-iso26.test.js`（3 条，先 RED 3 fail：restore 写入
+  外部哨兵、purge 删外部哨兵、sweep 删外部哨兵）；聚焦 161 pass。`clean-test-residue` 加 `iso-st26-`。
+  审计确认 `deleteSessionToTrash`/`purgeSessionDirect`/manager delete-core/`deleteProducedFile`/trashId/manifest/FIFO
+  已有防护；sweep 启动期无会话锁、`recoverCorruptEntryInfo` 无 4MB 有界读、EXDEV cpSync FIFO 未回归列残余。
+- **snippet/搜索片段 UTF-16 代理对**：`collapsedSnippet` 按 160 码元硬截断，`'a'.repeat(159)+'😀'` 产出末尾孤立高代理项
+  （`/messages` compact、标题/恢复预览、尾窗 fallback 均受影响）；`searchSnippet` 命中窗口 ±45 与 158 截断可切坏
+  代理对（孤立低/高代理项）。修复：`session-file.js` 截断点落在合法高+低代理对中间时回退一码元停止（文本自身孤立
+  代理项保持原样）；`index.js` 新增 `snapSurrogateStart/End` 对窗口起止与 158 截断统一回退配对边界，片段 ≤160 且含
+  命中词。新增 `server-search-26.test.js`（3 条，先 RED）；聚焦 145 pass。`clean-test-residue` 加 `iso-ss26-`。
+  审计确认查询/参数/过滤/尾窗/HTTP 错误脱敏等既有边界均通过；重复参数取首值为既有语义。
+- **manager 批量操作客户端并发**：`runBatches` 无同步 in-flight 标志，同帧双击/键盘重入可并发两遍 archive/delete；
+  批量在途关闭设置页（卸载）不取消请求，迟到响应仍写状态并 `/list`。修复：`batchPendingRef` 单在途；共享
+  `AbortController` 传入 `api`，卸载 abort 清 pending；每步前后检查 mounted/signal，仅挂载时结算写状态与 reload。
+  新增 `client-bulk-26.test.js`（2 条，先 RED 2 fail：archiveCalls 2≠1、signal.aborted false）；客户端回归 650 pass。
+  残余：manager `selected` 在列表刷新后未按现存行清理（其他标签页删除后旧选中 ID 可能仍被提交，404 计成功）；
+  `deleteFilesOf` 卸载后仍可能 setDetails/reload；面板 restoreEntry/purgeEntry 无 sessionRef 守卫（当前 busy 阻塞，
+  暂不可达）。
+- 集成全量 **2069 tests / 0 fail / 0 skip**（约 61.7s）。
+
+## 0.80.25 变更摘要
+
+- **服务端文件读取安全**：① `readSessionFileAsync` 由检查后按路径 `readFile` 改单次 `fs.promises.open(LOG_READ_FLAGS)`
+  + 同一 FileHandle `handle.stat().isFile()` + `fs.promises.readFile(fh)`，消除检查后重开读到未校验 inode 的 TOCTOU
+  （同时保留既有读盘计数/慢读钩子）；② `readSessionTail` 遇 symlink 日志原返回底层 `ELOOP` 并泄露绝对路径 → 入口
+  lstat 拒绝 symlink/非普通文件，`readFileRange` 把 ELOOP/ENXIO/EINVAL/ENOTDIR/EISDIR 统一映射 409 可操作文案无路径。
+  新增 `server-read-iso25.test.js`（2 条，先 RED 2 fail：TOCTOU 读到 SWAPPED-B、ELOOP 路径泄露）；聚焦 234 pass。
+  审计确认 `prefs.js`/`stage-store.js`/`xproc-lock.js` 已有 lstat/O_NOFOLLOW|O_NONBLOCK/fstat/有界读+tmp O_EXCL rename
+  防护；host-meta 无直接文件 IO；`clean-test-residue` 加 `iso-sr25-`。
+- **manager 归档并发**：`archive`/`unarchive` 未纳入会话写锁，与并发 manager delete 竞争时会话目录已删且归档集合已清后，
+  挂起的 archive 又把已删 id 写回 `archivedSessionIds` 返回 200 留下归档墓碑 → 两条路由改包 `withSessionLock(id)`，
+  与 delete-core/trash/commit 共用按会话 FIFO 锁；`archiveSession` 后若 registry 暴露 `archivedSessionIds` 且两拼写均未
+  生效不再谎报 200，重试仍失败返回 `409 archive-not-applied`（原始错误仅日志）。新增
+  `manager-archive-concurrency.test.js`（3 条：archive+delete 无墓碑、archive→unarchive 串行、静默 no-op 409；先 RED）；
+  聚焦 184 pass。`clean-test-residue` 加 `iso-sm25-`。残余：跨进程仅日志写用 xproc 锁，目录删除/恢复无跨进程锁；
+  `unarchive` 返回 sessionId 用请求拼写（无功能错误）；purgeAllTrash 与单条竞争时已移走条目记 failed 404 视为幂等。
+- **客户端工具开关并发**：`toggleAgentTool` 快速连点/同帧触发会并发两个 `set-agent-tool`，旧响应覆盖新状态、
+  `finally setAgentToolBusy(null)` 提前解锁；卸载后迟到响应仍写状态/弹 toast。修复：`agentToolPendingRef` 单在途、
+  `agentToolSeqRef` 代次只应用最新响应、请求带 `AbortController`，卸载 abort 并清理递增代次。新增
+  `client-toggle-25.test.js`（2 条：并发连点只发 1 请求；卸载 abort 且迟到不落状态；先 RED 2 fail）；客户端回归
+  648 pass。残余：manager/delete 批量、列表/详情、prefs 保存、mergeXtab 重拉仅走查未逐一补测试。
+- 集成全量 **2061 tests / 0 fail / 0 skip**（约 97s，高负载时段）。
+
+## 0.80.24 变更摘要
+
+- **服务端磁盘/FS 故障注入**：① `xproc-lock` `releaseLock()` 读取锁文件遇 EACCES 会抛错覆盖已成功写入的返回值（
+  500 但日志已写）→ readLock 纳入 try/catch，失败仅 warn，残留锁由租约过期回收；② 会话日志被 FIFO/符号链接占位时
+  `readSessionFile`/`readSessionHeader`/`readSessionPrefix`/`readSessionFileAsync`/`readFileRange` 会永久阻塞或
+  跟随到 sessions 外 → 统一 `O_RDONLY|O_NOFOLLOW|O_NONBLOCK` + fstat.isFile() 校验，非普通文件/符号链接抛 409
+  `this session log is not a regular file or symbolic link; ...`；异步保留 fs.promises.readFile flag 兼容注入钩子。
+  新增 `server-fault-08024.test.js`（3 条，先 RED 3 fail：锁 EACCES、FIFO 子进程 8s 超时、symlink 被跟随）；
+  55 个服务端聚焦文件 455 tests：445 pass / 0 fail / 10 既有 skip。`clean-test-residue` 加 `iso-sf24-`。
+- **客户端网络故障注入**：合并删除对话框 `DeleteSessionDialog` 缺请求代次守卫——会话 A 慢响应在途时打开 B：
+  A 成功迟到关掉 B 对话框、A 失败把 alert 显示在 B、A finally 无条件释放 B 的 busy 锁 → 新增 `genRef`（OPEN/关闭
+  递增），成功/失败/finally 仅当代次仍当前时写状态（A 已实际成功仍派发 CHANGED 与 refreshSessions）。新增
+  `client-fault-24.test.js`（2 条慢响应成功/失败 + busy 防重，先 RED 2 fail）；客户端回归 646 pass。其它面板/贴条/
+  注入器/Trash store/manager/prefs 失败路径核对未见新确定性 bug；`toggleAgentTool` 无并发防重列观察项。
+- **0.4 manager Lighthouse（有 5 会话行）**：mobile 375×812 与 desktop 1280×800 均 Accessibility **100**、
+  Best Practices **100**、SEO 75、Agentic **100**；仅余 failing audits 为宿主节点（Account menu / Choose workspace
+  的 label-content-name-mismatch、缺 meta-description）；插件 tab 徽标/titleCell/`.ssm-danger` 全部消失。暗色确认弹窗
+  375px：`.ssm-danger` 7.02:1、`.ssm-danger-solid` 5.42:1，弹窗 343px 无横向溢出，未勾选 checkbox 前 Confirm disabled；
+  浅色 `.ssm-danger` 9.75:1 / solid 7.14:1。无代码改动。
+- 集成全量 **2054 tests / 0 fail / 0 skip**（约 67.0s）。
+
+## 0.80.23 变更摘要
+
+- **stage 并发修复**：`commitStage()` 的 unreachable（404 / 409 not found/not visible）分支原无条件 `clearStage(sessionId)`、
+  清 `stageTimers` 与 `autoCommitFailedGeneration`——当 A 提交在途（等锁）期间用户登记新 stage B，A 以目标失效失败会
+  把不属于 A 的 B 静默删除并取消其自动提交。修复：与成功路径同口径先 `readStage` 比较 `stageGenerationOf(current)===generation`，
+  仅仍属于 A 才清理；B 保留。新增 `server-final-23.test.js`（1 条，先 RED 复现 B 被删 → GREEN）；`clean-test-residue`
+  加 `iso-sf23-`。manager 接口缺失 Content-Type 仍保持兼容接受（宿主来源信任终局，未改动）。
+- **color-mix 旧浏览器 fallback**：0.80.20 实底 danger 按钮 `background`/`border-color` 直接换 color-mix 无纯色兜底，
+  旧浏览器会丢声明；现先写原 error 纯色再写 color-mix（现代浏览器后者胜出，旧浏览器回落纯色）：`.ssm-danger-solid`
+  （background/border + hover）、`.sdel-dangerSolid`（background/border + hover）、`.mopsRdDanger`、`.mopsTrashWarn`。
+  新增 `ui-color-mix-fallback-0.80.23.test.js`（4 条，先 RED 4 fail），同步 `ui-dark-danger-solid-0.80.20` 断言；
+  真实 0.4 Chrome computed 仍为混色（`color(srgb 0.694 0.0559 0.0559)` = #b10e0e）。
+- **最终稳定性/打包**：0.80.22 干净副本 Node24 2044/2044、Node22 2044/2044、6 CPU hog Node24 2044/2044（114s），
+  0 flake；`npm pack` 47 entries / 888,255 bytes（仅 src 43 + LICENSE/README/cordis.patch.yml/package.json），无
+  .github/tests/docs/敏感项，解包逐文件一致，隔离 profile `dsh plugin add` rc=0、bundles 追加、dump-config 含插件层、
+  `node --check` 入口通过；CI lockfile/workflow sha 未漂移、`ci-host-lockfile` Node22/24 7/7；clean-test-residue 5/5。
+- 未完成：0.4 mobile manager Lighthouse（隔离 0.4 已启动/4 行显示，未进入 Settings → Session manager 取分）。
+- 集成全量 **2049 tests / 0 fail / 0 skip**（约 65.3s）。
+
+## 0.80.22 变更摘要
+
+- **跨标签页/xtab 修复**：① 合并删除客户端直接派发本地 `CHANGED_EVENT` 未走 `emitChanged`，从未跨标签页广播 →
+  00-core 本地 CHANGED 监听对非 emitChanged 派发补发 xtab（`__emittingChanged` 防重复）；② xtab 协议丢失
+  `sessionIds`（多 id 删除对端当无 id 清空全部缓存/误关无关面板）与两拼写未归一 → 协议/合并支持 `sessionIds`
+ 归一去重，面板/注入器/贴条/Trash store 按 id 集合精确匹配；③ 250ms 防抖合并吞掉 `session-delete` 语义
+  （后跟 revert/prefs 时只留后者 kind）→ `mergeXtabChange` 优先保留 `session-delete` 并保留 `kinds` 数组，解决
+  prefs+数据写合并时两端订阅者漏刷；④ 管理端设置页列表不响应 xtab/本页删除/恢复/永久删除广播 → manager 客户端
+  订阅本地 CHANGED + xtab，遇 `session-delete/restore/purge` 重拉 `/list`。新增 `client-xtab-22.test.js`（4 条，
+ 先 RED 4 fail）；客户端回归 644 pass。
+- **stage 代际与服务端工具**：`stageCommits` 单飞键/成功后只清自己/调度/自动提交失败代际判断漏 `upToSeq`/`opId`
+  → 同毫秒两份不同 stage 被当同一代（B 拿到 A 结果、A 完成后连坐删 B 文件）；新增 `stageGenerationOf(stage)`
+ 含 `createdAt|seq|kind|upToSeq|opId` 统一 4 处。agent 工具 `execute(args)` 在 try 外解引用 `args`（null/原始值
+  抛未脱敏 TypeError、非字符串 action/sessionId 静默强转）→ `message_ops`/`workbench_session_delete` 移入 try 并
+ 校验，畸形返回 400 公共投影文案。新增 `server-audit-22.test.js`（2 条，先 RED 2 fail）；宽聚焦 311 tests
+  304 pass / 0 fail / 7 既有 skip；真实 HTTP 19 路由矩阵无 500/路径泄漏/HEAD 带体/keep-alive 污染。`clean-test-residue`
+  加 `iso-sa22-`。
+- **稳定性/打包**：0.80.21 干净副本 Node24 2 轮 + Node22 2 轮全量 2038/2038（60–67s）；6 CPU hog 高负载首轮
+  1 fail（`boot-sweep-hardening` D3 端到端固定 sleep 400ms）→ 改 25ms 轮询最长 8s（断言不削弱），修复后 Node24
+  高负载全量 2038/2038（106s，loadavg→12.6）、Node24/22 全量各 2038/2038。`npm pack`：882,884 bytes / 47 entries
+ （仅 src 43 文件 + LICENSE/README/cordis.patch.yml/package.json），不含 `.github`/tests/docs/scripts；解包逐文件与
+ 干净副本一致，隔离 0.3 `dsh plugin add` rc=0，启动 0.3 宿主页面含插件模块（client bundle 4.5MB）且 `/prefs`
+  200、路由/404/405 正常。CI lockfile sha256 未漂移；`ci-host-lockfile` Node22/24 7/7。
+- 集成全量 **2044 tests / 0 fail / 0 skip**（约 59.2s）。
+
+## 0.80.21 变更摘要
+
+- **客户端注入/生命周期审计**：全量扫描 `innerHTML`/`dangerouslySetInnerHTML`/`insertAdjacentHTML` 等——3 处 innerHTML
+  与 2 处 dangerouslySetInnerHTML 均为静态 SVG 字面量/常量，业务数据均走 React 文本或 textContent，无动态
+  href/src/on*；新增 `client-inject-21-static.test.js`（49 项静态注入锁 + 检测器自检）。修复 `/undo` `/redo` 斜杠源：
+  原模块级布尔在卸载后不复位、双 ctx 共享时第一个卸载会摘掉仍在用的源 → 改按服务实例 + active owner 引用计数，
+  经 `ctx.effect` 释放。修复 HMR/卸载后自建按钮沿用旧闭包：`80-inject.js` dispose 保留就地编辑草稿后关闭、摘除
+  `.mopsUserRevert/.mopsUserEdit/.mopsPendingWithdraw/.mopsIeWrap`（跳过 React 槽 `data-mops-slot=1`）与两个样式标签；
+  `client-injector-hmr.test.js` 新增 3 例（先 RED）。
+- **核心 fuzz 第二角度**：修复 `session-file.readSessionTail` 两处：① 文件头有非帧/损坏字节但窗口覆盖整文件时仍报
+  `complete:true` → 仅当帧链起点为 0 才 complete，否则返回可读尾部并标 partial；② 读取期间文件增长后 `maxWindow`
+  仍按旧 size clamp，宿主追加帧大于旧文件时误报 `unavailable` → size 变化后重算 maxWindow 并约束 window。
+  新增 `core-fuzz-21.test.js`（3 条：2 定向 + 24 组固定种子尾窗对拍，约 0.28s）。额外探针 150 组索引增长、200 组
+  增量 rich、200 组 restoreProgress/索引/planRestore、120 组尾窗/前缀/async 随机文件，除上述无新分歧。
+  `clean-test-residue` 加 `iso-cf21-`。
+- **测试稳定性**：`derived-incremental-parity` 增量合并预算原用单次墙钟（高负载双跑可 303ms vs 预算 53ms 假红）→
+  改用 `process.cpuUsage()` CPU 时间比值判据（预算保持 max(50ms, calibCpu×0.5)），墙钟保留 2s 数量级护栏；修复后
+  Node24/Node22 定向 3/3、双跑定向 70/70。Node24 2 轮、Node22 2 轮全量 1983 tests 基线均通过（除修复前那次假红），
+  6 CPU hog 高负载全量 1983/1983；CI lockfile sha256 未漂移、workflow/pin 一致。
+- 集成全量 **2038 tests / 0 fail / 0 skip**（约 69.2s）。
+
+## 0.80.20 变更摘要
+
+- **0.4 manager 375px 真机**：选中 2 行 → Archive 确认弹窗 `16..359 w=343`、按钮 195..261/269..341 均在弹窗内、
+  `scrollWidth=375`；Delete selected checkbox 门控（未勾选 Confirm disabled，勾选后 enabled）；真实 Esc 关闭 Archive
+  弹窗后焦点回 `BUTTON.ssm-btn`（Archive）且选中保留；Cancel 后焦点回 Delete selected；确认归档 `POST archive` ×2
+  200 → list 6→4、提示 `2 succeeded, 0 failed`。未发现插件缺陷。
+- **深色危险色对比度**：0.4 暗色 token error-primary `#f25a5a` / label-primary `#f9fafb` / bg `#232324`。
+  实底白字 `.ssm-danger-solid`/`.sdel-dangerSolid`/`.mopsRdDanger`/`.mopsTrashWarn` 原浅色 4.50:1、深色 3.29:1
+  → 改为 75% error + 25% 黑：浅 `#b10e0e` **7.14:1**、深 `#b54444` **5.42:1**（含 hover）；`.ssm-danger`/
+  `.ssm-error`/`.sdel-error`/`.sdel-warn`/`.mopsDanger`/`.mopsAction.danger` 55% 混色实机/公式暗色 7.91–8.38:1。
+  新增 `ui-dark-danger-solid-0.80.20.test.js`（5 条，先 RED 4 fail）。0.4 mobile manager Lighthouse 未执行。
+- **服务端硬化残余**：xproc 历史 `.stale-*`（0.60.0–0.80.7 旧抢占残留）纳入机会式 janitor（同目录本锁前缀、
+  lstat 普通文件、O_NOFOLLOW+fstat dev/ino/mtime、>1h、上限 16、复核后 unlink、错误吞掉）；`host-meta`
+  `noteMetaFailure` 源头套 `sanitizePublicWarning`（原始错误仅 console.warn）；`session-data.readTitles` 与
+  `delete-core.stripProjection` 把 storageDomain 访问器链纳入 try，缺服务/异常时分别空标题降级/返回 false 不再 500。
+  `workbench_session_delete` 无 cwd 授权按公开契约保留（证据同 0.80.14/17）。新增 `server-hard-20.test.js`
+  （6 条，先 RED 6 fail）；聚焦 308 tests：301 pass / 0 fail / 7 既有 skip。`clean-test-residue` 加 `iso-sh20-`/`iso-cf20-`。
+- **核心 fuzz 扩展**：400 固定种子 ×10–18 步真实命令序列（2452 批次）、索引逐帧 40 步、session-file 120 组
+  尾窗/残魔数、20000 组畸形 data 事件对拍；修复 `log-index-cache` 窗口状态机对 falsy 非对象 `data`（`0`/`false`/
+  `""`）与全量 `planNoticeWindow` 分歧（`applyWindowStep` 改 `data?.turn ?? null`，`sameWindow` 合成分支要求
+  openTurn===null），避免索引误抛 409 `session is between steps`。新增 `core-fuzz-20.test.js`（2 条，先 RED）。
+- 集成全量 **1983 tests / 0 fail / 0 skip**（约 70.6s）。
+
+## 0.80.19 变更摘要
+
+- **客户端会话级写代际**：`00-core.js` 新增 `__panelMessagesSidWriteGen`（LRU≤256 + 淘汰 epoch + 单调序号）；
+  `setPanelMessagesStage(sid)` / `dropPanelMessages(sid, view)` 仅递增本会话写代际，无 sid 的 `dropPanelMessages()`
+  仍全局递增并清全部；`loadPanelMessages` token/flightContext 纳入本会话写代际与 memoGen，无关会话写不再使在途读取
+  stale 或破坏 same-flight 合并，同会话 stage/drop 仍作废旧读取。`70-revert.js` 恢复直读守卫改用
+  `panelMessagesWriteSnapshot(sessionId)` + `reqSeq`，无关会话写不再跳过直读、同会话写仍跳过。`60-session.js`
+  `composerEditor()` 真实 DOM 复用 `findComposerTextarea()`，写后回焦不落隐藏/面板 contenteditable。新增
+  `client-sidgen-0.80.19.test.js`（11 条，先 RED）；客户端 580 pass。
+- **服务端核心 fuzz 对拍**（`fuzz-server-0.80.19.test.js`，固定种子 120 组，约 320ms）：300 组派生/规划对拍
+  （全量 vs 增量 vs 索引）、80 组 session-file 编解码/截断/位翻、40 组 ops-write 随机命令序列。修复 3 个真实
+  问题：① 增量派生把非 own marker（`source.kind` 非 system*）写成 `{startSeq,endSeq}` 并按 pending 判完成，
+  与全量 `restoreProgressFromIndex` 分歧（增量现区分 own/passive marker，字段与全量一致）；② `ops-write` 非合成
+  窗口（已有打开 turn/step）restore 失败时不补记账、advance step 被拒后不重开 step，重试重复重放（从
+  `plan.turnStep.step` 初始化 `stepOpened` 并允许非合成窗口重开）；③ `readSessionPrefix` 在文件全部读完且帧数
+  恰等于 `maxFrames` 时误报 `truncated:true`（改为仅总帧数更大或未到文件尾读满才标截断）。聚焦 289 tests：
+  283 pass / 0 fail / 6 既有 skip；`clean-test-residue` 加 `iso-cf19-`。
+- **0.4 375px 真机**：回撤贴条展开/丢弃确认（dock 32..336、confirm 44..324，按钮无遮挡，`scrollWidth=375`；
+  真实 Esc 后焦点回 `.mopsRdDiscardLink`）；铅笔编辑器（wrap 87..336，Cancel/Save and send 均视口内，Cancel 后
+  焦点回 `.mopsUserEdit`）。丢弃后 API 仍 `markerCount:1` + 块 hidden/按钮 disabled 为既有 discard 语义（不再恢复），
+  非缺陷。manager 批量确认弹窗 375px、深色主题危险色实机对比度未完成。
+- 集成修复 `ux-batch.test.js` 对 `restoreRow` 的固定 4200 字符切片（sidgen 加长后截断 finally 断言）改为切到
+  `cancelDiscard` 边界；集成全量 **1970 tests / 0 fail / 0 skip**。
+
+## 0.80.18 变更摘要
+
+- **same-flight / 回撤守卫**：`loadPanelMessages` 的合并上下文纳入 `__messagesMemoGen`（`invalidateMessagesMemo` 递增），
+  失效后的读取独立发新请求不返回旧在途结果；增量失败内部降级全量时迁移在途 context，使恢复期间的新调用方合并到
+  恢复取数、全部拿到非 stale 结果；RevertDock 恢复成功后直读前记录 `__panelMessagesGen` 与 `reqSeq`，晚到直读不覆盖
+  新 markers。新增 `client-audit-18.test.js`（3 条，先 RED 3 fail）；客户端 569 pass。
+- **服务端残余**：`opIdFingerprint` 改显式栈迭代 + 深度上限 64（循环引用/5000 层嵌套受控 400，不再 RangeError 500；
+  正常指纹逐字节不变，导出纯函数/`_internals`）；`sanitizePublicWarning` 覆盖 `file://`/多重斜杠/UNC/`\\?\`/盘符/
+  多种引号与控制字符、`what` 前缀清洗并限长 280；`session-trash` `agentRunning` 捕获 `agents.get` 异常→409 保守拒绝；
+  `session-cascade` `truncated`（>5000 会话/深度 64）改为 fail-closed 409，单条回收站/永久删除、批量项与 manager
+  `delete-core` 均不再删除根目录（批量保留 `lineage-depth-truncated` warning 与 failed 行）。新增
+  `server-residual-18.test.js`（9 条，先 RED）；聚焦 197 + 193 tests 0 fail。`clean-test-residue` 加 `iso-sr18-`。
+- **0.3 Lighthouse 全采样**：回撤贴条展开/丢弃确认 Desktop 95 / Mobile 98；侧栏删除弹窗 100/100；manager 批量确认
+  弹窗 100/100；manager 列表 Mobile 修复前 96 → **100**（`.ssm-btn.ssm-danger` #ec1313 白底 4.49:1，与 0.80.14 同款
+  color-mix 55% 混 `label-primary`；同时 `.ssm-error`/`.sdel-error`/`.sdel-warn` 同步）；Desktop manager 97；剩余失败
+  节点均宿主（Account menu、缺 main、turn markers target-size、meta-description）。375px 贴条/侧栏删除/manager 批量
+  确认无横向溢出、Esc 焦点分别归还 discard link/会话行/Delete selected。新增 `merged-danger-contrast-0.80.18.test.js`
+  （2 条，先 RED 2 fail）。0.4 375px 贴条/编辑器/manager 批量确认未执行。
+- 集成全量 **1954 tests / 0 fail / 0 skip**（约 57s）。
+
+## 0.80.17 变更摘要
+
+- **RevertDock 并发竞态（0.80.16 回归）**：0.80.16 的 stale 语义下，回撤后 RevertDock 与注入器几乎同时以
+  `view=full` 重拉 `/messages`，后者递增 latestReq 将前者判 stale → 贴条检查 stale 后放弃，服务端 marker 已写入
+  但 `.mopsRd` 不出现。修复：`loadPanelMessages` 对同 key、同代际（gen/globalDelete/sidDelete/readEpoch）在途
+  读取做 single-flight 合并，两路共享同一请求与结果；写代际/删除/切会话变化后不合并仍各自独立。新增
+  `client-load-coalesce-0.80.17.test.js`（2 条）；真实隔离 0.3 Chrome 点击 Revert 后 `.mopsRd` 正常出现
+  `1 pending to restore (5 still rolled back)`。`client-dock-0.80.8` 旧失败晚到用例改为中间 drop 代际以继续验证。
+- **面板焦点归还触发入口**：打开事件 detail 携带实际触发按钮（头部 `OpsButton`、Trash 胶囊/侧栏快捷入口），
+  `30-panel` 优先采用已连接/可用/未隐藏/有尺寸且可聚焦的 trigger，否则回退 activeElement；关闭时再校验，
+  触发元素已卸载/隐藏/失能则不抢焦到 composer。新增 `client-panel-focus-trigger-0.80.17.test.js`（8 条，先 RED
+  5 fail → GREEN）；375×812 真机：焦点在 composer 时点击 0.3 头部入口/0.4 Trash 胶囊打开面板，Esc 后焦点分别
+  回到 `Message ops (revert / delete / branch)` 按钮与 `Trash · 1` 胶囊，面板稳态 0..375 无溢出。
+- **批量子代理孤儿**：`deleteSessionsBatch` 中同一批 `items` 子代理排在父会话前且自身校验失败（如 expectedTitle
+  错）时，子代理被标 checked；父级联 `removeOne(child)` 返回 null 后仍删父目录 → 子目录留盘成孤儿。修复：
+  级联循环仅在子项确实 `deleted` 时跳过，否则复用失败行挂到父会话、阻止删根并保留失败结果。新增 1 条测试。
+- **opId 指纹硬化**：原指纹把整份规范化请求体（HTTP 上限 1MB）存入 512 条 LRU 可占数百 MB；改 route+规范串
+  SHA-256 定长摘要（保留 `|stage:<identity>` 语义）；并直接用键值列表构建规范串，修复 `__proto__` 触发原型
+  setter 被丢键导致不同参数误判同一动作。新增 2 条测试（200KB 填充指纹长度 ≤256；两次不同 `__proto__` 第二次 409）。
+- **真机补验**：0.4 375px Delete forever 首次点击变 `Click again to delete forever`、第二次命中 `POST /session/purge`、
+  面板 `Trash entry permanently deleted`+空态+胶囊消失；侧栏删除弹窗 343px 在视口内；0.3 铅笔编辑器 Mobile LH
+  Accessibility 93（失败均宿主 Q51KRG_trigger/缺 main/meta）。`clean-test-residue` 加 `iso-sa17-`。
+- 集成全量 **1940 tests / 0 fail / 0 skip**（约 59s）。
+
+## 0.80.16 变更摘要
+
+- **回收站胶囊真机复验**：0.4 隔离宿主拦截首次 `/session/trash` 500 且零条目 → 胶囊 `回收站读取失败`（无
+  `读取失败：`/0 计数/`!`），aria/title 带错误详情；约 10.1s 后自动重试 200，胶囊消失；有旧 entries 时失败保留
+  `回收站 · 1` + `!`，恢复后清除；英文 locale 为 `Trash failed to load`。修复错误态重挂载丢 retry timer：
+  首订阅者加入时若 store 仍 error 重新 `armTrashRetry()`。
+- **客户端作废响应/焦点**：`loadPanelMessages` 被新请求/删除/切会话/写代际作废时返回 `{stale:true,data,rows}`；
+  `30-panel`/`70-revert`/`80-inject`（`fetchRows`/`refreshSurface`）忽略 stale，不更新 UI/缓存/错误态；
+  正常响应 shape 不变。`findComposerTextarea` 改为支持宿主 0.3/0.4 实际的 `[data-composer-input][contenteditable]`
+  并优先 `[data-composer-seat]`，跳过禁用/隐藏/面板/对话框/inert；RevertDock 重试成功仅在焦点确已丢失时归还
+  头部/回 composer，不再抢用户输入。新增 `client-audit-16`（6 条）与 `client-ui16-remount-stale`（3 条）。
+- **测试隔离**：7 个硬编码 `/tmp/iso-*` 测试改 `makeTempDir`（落在 TMPDIR 并自动清理）；`clean-test-residue` 补
+  `iso-h9-`/`iso-se11-`/`iso-xh10-`；`clean-test-residue.test` 扩展静态守卫（makeTempDir 前缀登记、硬编码
+  `/tmp` 创建/绝对前缀/绕过 os.tmpdir 的 mkdtemp 拒绝、合法数据/断言 `/tmp` 字面量放行 + 正负对照）；自定义
+  TMPDIR 探针 40 次创建全部落于 TMPDIR、测试后 0 残留。
+- **测试稳健性**：boot-sweep D3 变体改轮询 `autoAttempts`/文件消失（8s 上限）不再固定 350ms；FIFO 子进程
+  timeout 2.5s→10s；消除并行高负载下的假红。
+- 集成全量 **1927 tests / 0 fail / 0 skip**（约 79s，高负载并行时段）。
+
+## 0.80.15 变更摘要
+
+- **回收站胶囊错误态（手机真机反馈）**：`entries=0` 且加载失败时原渲染 `panel.loadFail`（「读取失败：」带冒号）
+  + `!`；新增 i18n `chip.trashLoadFail`（zh「回收站读取失败」/en `Trash failed to load`），零条目错误态不再
+  叠加 `!`/0 计数，title/aria 保留错误详情；有旧 entries 保持「回收站 · N」+ `!` 与点击重试语义。`87-trash-shared.js`
+  新增 `TRASH_RETRY_MS=10000` 独立单 timer：有订阅者失败后延迟重拉，成功/卸载/无订阅者清除，与 5min 兜底、
+  3s resume 节流互不冲突（瞬时 404/网络错误不再永久挂红）；新增 `client-trash-chip-error-retry.test.js`（5 条）。
+- **Lighthouse 复测**：0.4 面板详情 96→**100**（danger 对比度修复生效）、Session manager 93→**97**（剩余仅宿主
+  Account menu/target-size/meta-description）；面板初始/Trash/侧栏删除弹窗 100；编辑器 98、贴条 95 的 failing
+  audits 全部为宿主节点（Account menu、缺 `<main>`、Turn nav target-size、meta description），插件侧无可修节点。
+  0.3 采样：面板初始 Desktop/Mobile 100、编辑器 Desktop 98（宿主节点）；0.3 编辑器 Mobile/贴条/sidebar/manager 未采样。
+- **批量 opId 与 warnings 脱敏**：`opIdFingerprint` 递归归一任意深度 `sessionId`（顶层与 `items[].sessionId`），
+  `session-<uuid>`/裸 uuid 重试命中首次结果；真改参数/顺序/集合/跨端点仍 409。新增 `sanitizePublicWarning`
+  /`publicWarningOf`/`sanitizePublicWarnings`：损坏条目 purge warnings 的已知 errno 改可操作文案、未知文本替换
+  绝对路径/压平控制字符截断（`purgeTrash`/`purgeSessionDirect`/delete/restore 边界统一；`purgeAllTrash` 结构不变）。
+- **xproc janitor**：覆盖 `<锁名>.steal.dead-*` 与 `<锁名>.dead-*`（历史/手工命名），仍限 1h、单次 16、lstat
+  普通文件、O_NOFOLLOW+dev/ino/mtime；`.stale-*` 在 0.80.20 起也已纳入机会式 janitor；父目录 symlink TOCTOU 记录残余。`workbench_session_delete`
+  按公开描述「仅拒绝非法/未知 id」保留无 cwd 授权（证据与后续建议见报告）。
+- **稳定性/CI**：0.80.14 干净副本 Node24 2 轮、Node22 2 轮全量均 1905/1905、0 fail；6 CPU hog 高负载全量
+  1905/1905；双份干净副本 21 高风险文件 ×6 轮（Node24×3+Node22×3）114/114；server-hardening 高负载专项 6 轮
+  17/17；CI lockfile 重生成 sha256 逐字节一致、全新 npm ci 两 leg 各 64 包 6–7s、host-contract 75/75 + 4/4。
+  集成全量 **1916 tests / 0 fail / 0 skip**（约 61s，并行负载下）。
+
+## 0.80.14 变更摘要
+
+- **a11y/Lighthouse（0.4 真机）**：manager 选中 tab / Current 徽标文字由 accent-strong（#4d6bfe 白底 4.33:1）
+  改 `label-primary`（保留 accent 下划线/边框）；移除 `.ssm-titleCell` `aria-label` 让可访问名称由可见标题+id
+  计算（修 `label-content-name-mismatch`）；新增 `merged-client-a11y` 断言。danger 按钮文本（`Hide this` 4.49:1）
+  在 @supports color-mix 下与 `label-primary` 混 55%（浅 9.72:1、深 9.25:1），新增
+  `test/client-danger-contrast.test.js`。0.4 快照分数：消息面板初始 100、Trash 空 100、侧栏删除弹窗 100、
+  编辑器 98、贴条 95、manager 修复前 93/96；0.3 未采样，修复后未重跑 Lighthouse。
+- **批量端点/agent tools/xproc 审计**：`session-batch`/`session-trash` 逐项失败统一 `publicErrorOf`（原先
+  `delete-batch` 等回显绝对路径）；`normalizeBatchItems` 与内部计数按 `canonicalSessionId` 归一
+  （`session-<uuid>` 与裸 uuid 去重/建键，行内仍回显原值）；`message_ops` 目标 header 无 cwd/非字符串改为 403
+  （与宿主 `headerAuthorized` 同口径）；`workbench_session_delete` 错误经公共投影
+  `delete failed (<status>): <public>`；xproc 新增 `sweepDeadXprocClaims()` 机会式清理本日志锁前缀的陈旧
+  `.steal.dead-*`（lstat 普通文件、O_NOFOLLOW 打开核对 dev/ino/mtime、>1h、单次上限 16、错误吞掉），
+  `.steal` 协议不变。新增 `server-audit-0.80.14.test.js`（5 条）。
+- **客户端尾项**：per-session 文本/删除代际 Map LRU 上限 256，新增淘汰 epoch（`v:<gen>`/`m:<epoch>`）防止
+  「记录→删除→淘汰→缺失」让旧在途 `/messages`/`/text` 写回；删除时清理 `latestReq`；`setPanelMessagesStage`
+  递增全局代际（修复 stage 更新被旧在途响应覆盖）；`findComposerTextarea()` 跳过 disabled/hidden/面板/对话框/
+  inert/aria-hidden 候选并优先 composer 区域，无目标不聚焦。新增 `client-residual-0.80.14.test.js`（8 条）。
+- **CI 可复现**：新增 `.github/ci-host/{0.3,0.4}/{package.json,package-lock.json}`（lockfileVersion 3、
+  88 包、全 registry.npmjs.org + sha512 integrity）、`.github/ci-host/README.md`、`scripts/update-ci-host-lockfiles.mjs`；
+  workflow host-contract 改为复制 leg 文件后 `npm ci --prefix "$host_dir" --no-audit --no-fund --ignore-scripts`，
+  cache key 含 lockfile hash；新增 `test/ci-host-lockfile.test.js`（7 条离线校验）。本地全新 `npm ci`：0.3/0.4
+  各 64 包 4–5s，host-contract 75/75、0.4 兼容 4/4。`clean-test-residue` 加 `iso-sa14-`。
+- 集成全量 **1905 tests / 0 fail / 0 skip**（约 47.2s）。
+
+## 0.80.13 变更摘要
+
+- **客户端在途守卫**：`loadPanelMessages` 全量/增量/错误回退统一请求令牌（写代际、无 id 删除代际、
+  per-session 删除代际、切会话 epoch、同 key 最新序号，序号 Map 上限 64）并在缓存写入/清缓存前校验；
+  会话删除递增代际并取消在途/防抖 `/text`，`/text` 写入前校验代际与 tombstone；`SESSION_EVENT` 切会话
+  作废在途读取并递增面板请求序号；`session-delete` 命中当前会话时关闭面板/清空详情。RevertDock 重试成功
+  但贴条消失时，仅在焦点确实丢失且存在 composer textarea 时归还焦点（用户在其他控件则不抢）。
+  新增 `client-inflight-0.80.13.test.js`（13 条）。
+- **Trash chip 回焦刷新**：`87-trash-shared.js` 在共享 store 有订阅者时监听 `window focus`/`pageshow`、
+  `document visibilitychange(visible)`，3s 节流 + 在途首载不叠加，强制重拉 `/session/trash`（保留 5min 兜底、
+  stale 警告、CHANGED/XTAB 语义），卸载移除监听；新增 `client-trash-resume-refresh.test.js`（8 条）。
+  0.4 真机：直连 API 删除后 chip 仍 0，页面重聚焦后 GET 200、胶囊即时 `回收站 · 1`。
+- **0.4 真机批量/locale/错误**：2 个 fixture 会话批量 Archive/Unarchive/Delete selected（各 POST ×2 200、
+  `2 succeeded, 0 failed`、列表/计数/选中态刷新、空选中按钮 disabled、确认框 checkbox 门控、Esc 焦点归还
+  触发按钮、成功后触发按钮失能回退当前 tab）；Settings → General Language 切中文（`lang=zh-CN`，导航/
+  manager/确认弹窗全中文）；真实 404 `session not found` 无路径泄露、mock 500 中文失败汇总且不丢列表行；
+  正常流程 console 0 error/warn。
+- **服务端回归审计修复**：`stage-store`/`session-trash`/`prefs` 读取加 `O_NONBLOCK`（防 FIFO 永久阻塞）；
+  `listStageFiles` 仅接受普通文件、`dropUnreadableStages` 用 `O_NOFOLLOW|O_NONBLOCK`+fstat 有界读且回填写走
+  `O_NOFOLLOW` fd（防 symlink 写穿）；`writeAllFd` 0 字节写抛 EIO（防死循环）；管理端 415 仅在有 body 时关
+  keep-alive（`Content-Length:0` 保持复用）；自动提交失败 Map 在 cancel/手动 commit/丢弃/过期/成功时清理并按
+  代际比对删除（防同代新 stage 被旧记录抑制）。新增 `server-audit-08013.test.js`（7 条）；xproc 4 lane×20
+  轮 80/80 无残留。
+- **测试稳健性**：i18n/端点/安装闸改 3 次中位数上限 10s；client-cache 微基准 5 轮中位数+同进程基线校准；
+  derived-fuzz 上限 120s；body keep-alive/close 断言放宽到 2.5–3s 并改响应轮询；session-lock 超时用 2s/5s
+  提示上限 + 1.2s 慢写夹具 + `waitFor` 不变量；restore/max-log/extreme 改 `process.cpuUsage` 判 CPU 时间；
+  xproc 回收/租约 5s/6s/8s；client-lock-busy 3s；search-race/purge-deferred 改 `waitFor`；Node22 的
+  `revert-contract` 多帧 zstd 改按帧解码再拼接。高负载（10 hog）前 i18n 闸 2513ms>2000ms 假红，改后 27/27
+  pass；Node24 2 轮、Node22 1 轮全量 1855 pass；`clean-test-residue` 加 `iso-sa13-`。
+- 集成全量 **1883 tests / 0 fail / 0 skip**（约 44.7s）。
+
+## 0.80.12 变更摘要
+
+- **自动提交失败计数竞态**：Node 22 CI 上 `boot-sweep-hardening` 的 D3 变体偶发「第 2 次失败后即被清掉」
+  ——同一 stage 代际因重复 sweep/重复 timer 共享单飞 rejection，多个 catch 各累加 `autoAttempts`
+  （并可能由旧 timer 晚到失败误伤新登记的 stage）。修复：`scheduleStageCommit` 失败回调校验当前 stage
+  代际（`createdAt|seq|kind` 与本次一致才统计）、按会话记录已计入的代际避免重复计数、成功后清理；
+  `resetBootSweepLatchForTests` 同步清空（测试跨轮模拟重启仍每轮计 1 次）。新增/沿用 D3 变体验证
+  （Node 24 ×5、Node 22 均 pass）；全量 1855 tests / 0 fail / 0 skip。
+
+## 0.80.11 变更摘要
+
+- **真机收尾**：0.3 隔离 0.3.0-rc.3 真机完整点击回归（槽 Copy→Revert→Edit、铅笔打开/修改/Cancel 焦点归还、
+  回撤 200→hidden/贴条、丢弃确认 Tab/Esc、真实 discard/restore、console 0 error）；0.4 真机面板删除→
+  Trash chip 立即 `Trash · 1`→Trash tab 条目/Restore 200→空态/胶囊消失；Delete forever 双确认→purge 200
+  （运行中宿主加载的会话按 0.70.0 契约 deferred `pending-move`）；0.4 全程 console 0 error/warn。
+  0.80.10 Trash chip 不即时观察确认为直接 `fetch POST /session/delete` 不派发插件 CHANGED，UI 删除路径
+  `emitChanged(kind:'session-delete')` 触发共享 store 重拉；未改 87/88。
+- **管理端/错误映射/xproc**：`src/merged/manager/index.js` 入口对 GET/HEAD/OPTIONS 声明 body 设
+  `Connection: close`/`shouldKeepAlive=false`（11 条真实 socket 测试）；`src/errors.js` 在 storage/writeFailure
+  映射 `ENAMETOOLONG→413`、`ENOENT→404`、`EACCES/EPERM/EROFS→403`（文案脱敏，4 条测试）；`src/xproc-lock.js`
+  `tryCreate` 在 fchmod/writeSync/fsyncSync 失败时精准关闭 fd 并仅在 dev/ino 匹配时删除自己刚建的半成品锁，
+  消除半写锁阻塞 5min 与 fd 泄漏；父目录 symlink realpath/锁 symlink fail-closed 测试（6 条）。
+- **客户端缓存审计**：文本缓存按条数淘汰同步清理 `__panelTextMeta`；行表估算补 `turnEndSeq`/`stage`/
+  `partialReason` 与 range/preview 字符串；`setPanelMessagesStage` 重算 size 并调用裁剪、WeakMap 丢失时
+  重算回填；新增 `client-cache-audit-0.80.11.test.js`（3 条，先红后绿）。
+- **测试/CI**：干净副本 3 轮全量（1823）R1/R2 稳定、R3 复现 >4MB chunked 测试等待 900ms 过短 flake
+  （0.80.10 误改了另一处 waitMs；本轮实测改到正确用例 5000ms，前置 prefs 800→5000ms）；双跑负载下失败
+  仅来自既有硬时间预算与极端 TCP RST 竞态（已记录）；新增端点闸 wrapper 纯函数/CLI 回归测试
+  `test/gates-endpoint-wrapper.test.js`（8 条，含嵌套 sessionAction、动态路径告警、README 缺失/方法错）；
+  `scripts/verify-endpoint-docs.mjs` 修复动态 wrapper path 告警抑制逻辑；`clean-test-residue.mjs` 加
+  `iso-tr11-`。集成全量 1855 tests / 0 fail / 0 skip（约 46s）。
+
+## 0.80.10 变更摘要
+
+- **真机交互补完/UI 遗留**：合并 manager 与侧栏 DeleteSessionDialog 确认弹窗记录实际触发元素
+  （`event.currentTarget`），关闭/取消/Esc 优先归还触发按钮，失能回退当前 tab，菜单项卸载回退会话行；
+  0.4 真机验证铅笔 Save and send（`/edit` 200 → `/messages` → `/session/prompt` 200）、归档/取消归档、
+  Tools 开关回读、Delete selected 弹窗 Esc 焦点归还到触发按钮、DeleteSessionDialog Esc 回退会话行与
+  Move to archive 200；新增 5 条焦点归还测试。
+- **quietArchive 侧栏刷新澄清**：真实 0.4 `registry.setState` → storage-domain `domain/changed` →
+  `WorkspaceFeed` 推 `archived` 帧；真实 `workspace/follow` WS 与 Chrome 浏览器验证删除后约 1.5s 内
+  侧栏隐藏且 worktree 不被回收（无需刷新页面；0.80.9 的“需刷新”观察系时序/误判；仅保留 Trash chip
+  计数可能不即时的客户端小观察）——无生产代码改动。
+- **xproc-lock / GET body 加固**：锁/`.steal`/`.dead-*` 创建走 `O_CREAT|O_EXCL|O_NOFOLLOW` + 0600 +
+  fsync；读锁 `O_RDONLY|O_NOFOLLOW|O_NONBLOCK` + fstat + 4096 字节有界，symlink fail-closed，超长锁内容
+  按不可读锁宽限；释放/回收前 lstat 确认普通文件；保留 `.steal` 独占协议与并发语义。主插件全部路由经
+  `registerRoute` 包装：GET/HEAD/OPTIONS 声明 body 时 `Connection: close`（不消费不可信 body），正常无 body
+  GET 保持 keep-alive；新增 `xproc-lock-fs-hardening` 与 `get-body-keepalive` 测试（13 条）。
+- **客户端缓存字节预算/定时器**：`__panelTextCache` 48MiB、`__panelMessages` 96MiB 双上限 + LRU（保留最新/
+  单条超预算项；O(1)/单趟估算存 WeakMap），行表 LRU 刷新修复；关闭回焦 `setTimeout(0)` 纳入可取消定时器；
+  `loadPanelMessages` 共享行表引用契约与不污染 L1 回归测试；新增 `client-cache-budget-0.80.10.test.js`（7 条）。
+- **慢测试拆分 / CI 可复现**：`server-align-0805` 拆 5 文件（12.61s→5.13s 并行）、`server-p2-followup`
+  拆 4 文件（3.92s→2.60s），断言计数一致；固定 `cordisPlugins` 全新安装 0.3/0.4 各 64 包/17–18s 成功，
+  host-contract 75/75、0.4 兼容闸 4/4；全量集成 1823 pass / 0 fail / 0 skip（约 44s）。端点文档闸支持
+  `registerRoute({ path, handler })` wrapper 调用（19 路由 0 error/0 warning）；`server-hardening` 测试等待放宽（实际 >5MB chunked 用例在 0.80.11 修为 5000ms 并消除时序 flake）。
+
+## 0.80.9 变更摘要
+
+- **0.4 真实浏览器 E2E**：隔离 0.4 profile + 真实 git worktree，真机验证官方槽 Copy→回撤→铅笔、铅笔打开/
+  Cancel/焦点归还、回撤 POST 200 与 hidden/贴条、丢弃确认 alertdialog Tab/Esc/焦点、真实 restore/discard、
+  worktree 会话通过面板删除进回收站（worktree 目录/分支保留、归档集写入、刷新后侧栏隐藏+Trash chip 出现）、
+  恢复后条目/侧栏/worktree 保持、设置页三 tabs/详情/删除确认弹窗焦点/inert/Esc、侧栏删除菜单、消息面板；
+  console 0 error（仅宿主 composer 表单字段 issue）。0.3 隔离环境启动/插件加载/侧栏菜单已验证，点击回归未完成。
+- **客户端性能/a11y**：`applyStageToRows` 无 stage 快路径（约 4×）；`mergePanelRows` 全量单趟拷贝/增量 append-only
+  concat（全量 3.8×、增量 5.6×）并移除返回整表拷贝；`loadPanelText` 真 LRU；`turnInfo` O(n) 倒序扫描；
+  面板选中行推导合并单趟 + useMemo；RevertDock 错误态重试按钮 aria-busy/aria-disabled 防重、成功焦点归还
+  贴条头部、失败保留焦点、切会话复位（不抢初始焦点）。
+- **服务端加固**：415/405/401/403 前置拒绝对声明 body 回 `Connection: close`（管理端 400/404/405/415 同）；
+  `writeManifest` O_NOFOLLOW+0600+fsync、目录 0700；stage-store 读 O_NOFOLLOW+fstat+有界、写 O_EXCL|O_NOFOLLOW；
+  trash manifest 读有界 4MB+O_NOFOLLOW；prefs 目录 0700/文件 0600+有界读；`deleteProducedFile` 拒 FIFO/socket/
+  设备；auth 重探测失败退避防风暴；真实 HTTP 验证慢流 408、chunked 超限排空复用、>5MB 413+close 等。
+- **测试/CI**：新增 `test/_tmp.js` 让 112 个测试文件的临时 DSH_HOME 自动清理（隔离 TMPDIR 残留 85→0，
+  仅 Node compile cache）；`clean-test-residue` 导出 PREFIXES/`--dry-run` 并补 17 个 iso-* 前缀+覆盖测试；
+  xproc 抢占/释放改文件握手不再固定睡眠；客户端三处 sleep(1100) 改 `withClockOffset`；CI host-contract
+  固定 `cordis-plugin-{group,loader,include}` 版本（0.3→1.2.1、0.4→1.2.2-alpha.4）并加 npm 缓存/超时；
+  `write-entry-invariant` 允许 prefs/stage 的 O_NOFOLLOW fd 写并保留标记/目标约束。
+- 验证：全量 1795 pass / 0 fail / 0 skip；三闸 PASS；bench 14/14；宿主契约 74/74×2 + 模拟 75/75×2+4/4。
+
+## 0.80.8 变更摘要
+
+- **服务端 fuzz**：`planRevertFromIndex` 增加消息类型闸（`tool/result` 目标与全量一致 409）；
+  索引记录 `edit` 身份并复刻 edit marker 专属拒绝文案（revert/delete 对拍）；`derived-incremental`
+  为每个 marker 记录 `match`/`restored` 并在新批次补入落在旧 marker 区间内的未来 seq 候选，
+  修复增量 `pendingTurns`/`restoreComplete` 与全量分歧。
+- **API/安全**：主插件/管理端 `sendJson` 先序列化（BigInt/循环引用 → 500 标准错误）并加
+  `headersSent/writableEnded/destroyed` 保护；请求体读取新增 30s 总 deadline（408）、chunked 超限
+  排空上限 4MB + `Connection: close`、声明 `Content-Length > 1MB` 直接 413、JSON 深度上限 64；
+  `auth.js` secret 轮换后按 1s 限频单飞重探测（新 cookie 不需重启）；`prefs` 改 lstat + `O_NOFOLLOW`；
+  `setAgentTool`/archive 错误脱敏、`serviceOf` 忽略 null。
+- **服务端残余**：`log-index-cache` 增量解压改走 `session-file.decompressFrame` 共享安全上限
+  （索引路径不做高压缩比二次展开，超限丢索引回退全量）；`runDiskWrite` 在 `readFromIndex` 前先过
+  `maxLogBytes` 413 闸；`buildEntry` 超 1MB 预算直接返回 null。
+- **客户端核心**：`CHANGED_EVENT`/xtab/合并删除统一清理 per-session 缓存（支持 sessionId(s)、无 id 保守清空）；
+  manager `reload`/`openDetails` 支持 AbortController 取消旧连接；面板关闭/切会话/卸载取消 rAF 与短定时器；
+  回收站字段与 manager 列表/详情/lineage/fetches 畸形值安全归一化。
+- **隔离 0.3 真机交互**：验证槽按钮、铅笔打开/取消/500 失败保留、保存中不可切换、回撤写入与 busy、
+  贴条展开/丢弃键盘焦点/Esc/真实 discard/restore、`/messages` 首载 500 不渲染死按钮；修复编辑框
+  textarea 缺 `id`/`name`（Chrome DevTools 表单字段 issue）。
+- **RevertDock**：`RESTORE_IN_FLIGHT` 按会话隔离（含 discard 同步防重）；旧请求失败晚到不覆盖新请求在途/已落地态；
+  旧恢复/丢弃响应不修改已切走会话的 markers/note/restoring。
+- **0.4 worktree 全流程**：真实 0.4 profile + 真实 git worktree 验证回收站删除/恢复保留 worktree、用户主动归档
+  仍清理；`quietArchiveVariant` 补 `sessionKnown` 规范拼写校验（裸 uuid → 重试 `session-<uuid>`），
+  修复归档集/feed 不一致；README 对齐官方槽/quietArchive/已知限制。
+- 验证：全量 1772 tests 全绿（最终复跑见下）；三闸 PASS；`bench:gate` 14/14；宿主契约 74/74×2 + 模拟
+  host-contract 75/75×2 + 4/4。
+
+## 0.80.7 变更摘要
+
+- **跨进程锁真实竞态**：`xproc-lock.js` 陈旧锁抢占由「rename + inode 校验」改为独占创建
+  `<lock>.steal` 声明 + 删除前逐字节复核 + 声明者身份校验 + `finally` 释放；修复两个抢占者在
+  ext4 inode 复用/restore 窗口下「双持锁」或「双双 busy」的竞态（修复前 240 轮压力复现 5 次双持，
+  修复后 320 轮同负载 0 失败）；`.steal` 残留在死 pid/租约下回收；测试增加每轮失败诊断与残留断言。
+- **服务端 0.80.6 回归**：`decompressFrame` 不误伤合法高压缩大帧（先原上限，超限且未到 512MB 硬上限时
+  二次解压并仅当内容以 `{` 开头 NDJSON 时接受；20MB 文本合法帧通过、炸弹仍 409）；解压/损坏错误文案改
+  `this session log is corrupt: ...` 保留原因与修复指引；`host-meta`/`auth` 降级 catch 补 `console.warn`。
+- **客户端**：`__logBytesBySession` 改 64 项/30 分钟 LRU+TTL 与会话删除清理；manager `reload`/`openDetails`
+  加请求代次/取消（旧慢响应不覆盖新结果）；RevertDock 非 404 失败显示本地化错误横幅并可重试、期间禁用
+  恢复/丢弃；面板会话 ID 复制加 execCommand 回退与清理；回收站胶囊/侧栏失败保留旧计数并显示 `!` 警告；
+  面板 onScroll 用最新 `scrollTop`（同帧只调度一次）。
+- **官方 user-actions 槽**：partial 只读/首个 `/messages` 失败时槽不渲染死按钮；`removeUserActions` 不摘
+  React 槽按钮；无 dock 时槽点击从 `[data-conversation-session]` 取 sessionId；pending steering/本地回显
+  不注入用户动作；stage 取消后按钮恢复；新增 8 条真执行测试。
+- **0.4 worktree**：回收站删除/恢复的 archive 墓碑改为 `quietArchive`（0.3/0.4 registry 有
+  `requireState`/`setState` 时按 `archiveSession` 持久化语义写归档集/清 pin，但不派发
+  `workspace/session-archived`，避免触发 0.4 `WorktreeReclamation` 在默认 `retainOnArchive:false`
+  下删除会话 worktree）；用户主动归档仍走官方 `archiveSession`；新增真实 git worktree 探针 5 条测试。
+- 验证：全量 1740 pass / 0 fail / 0 skip；三闸 PASS；`bench:gate` 14/14；宿主契约 74/74×2 + 模拟
+  host-contract 75/75×2 + 4/4；发布与真机见报告。
+
+## 0.80.6 变更摘要
+
+- **回撤/铅笔按钮与官方动作栏**：注册官方 `conversation.chat.user-actions` 槽（id `message-ops-user-actions`，
+  order 20），React 与官方 `MessageIconActions` 同 commit 渲染回撤→铅笔按钮，位于 Copy 与 Branch 之间，
+  不再依赖 200ms 扫描后 append；槽按钮按 `messageId` 对应 seq 复用 `runUserRevert`/`runUserEdit`。
+  `slotOwnsHost` 在槽容器/槽按钮存在时禁止 DOM 注入重复；旧宿主无槽或槽不可用时保留 DOM fallback，
+  官方行晚到/React 替换时 `reconcileUserActionHost` 迁移/补回按钮并移除空 `.mopsUserActionsRow`。
+  `runUserRevert`/`runUserEdit` 支持 `sidOverride`（槽传入当前 sessionId）。
+- **极端会话加载**：损坏 zstd 帧/校验和统一映射 409 `corrupt session log`（不再 500）；解压上限
+  `min(512MB, max(16MB, 压缩帧×64))` 拦截解压炸弹；尾窗帧链定位复用失败起点，消除 ≥4 字节尾部垃圾下的
+  O(n²) 卡死；回收站根/条目目录 symlink 写/读/清理全路径 409 零副作用。
+- **用户乱用/API**：chunked 超大 body 排空剩余流后返回 413（不再 ECONNRESET）；管理端畸形 URL 400、
+  500 不回显原始错误/加 no-store+nosniff、拒绝非对象 JSON；stage 文件 ≤64KB 且 lstat 拒 symlink/非普通/
+  sessionId 与文件名一致；prefs ≤64KB 保留原文件回默认；host-meta storageDomain 访问异常降级；
+  BrowserAuth credentials 形状异常 fail-closed。
+- **客户端加载/渲染**：`/messages` 行表清洗（丢弃非对象/非法 seq、按 seq 去重）；`messages` 非数组抛错并
+  失效 memo；缺 `AbortController` 时 fetchWithTimeout/manager API 走 Promise.race 超时；stage 响应校验
+  kind/seq；manager `/list`/`/details`/`/agent-tools` 畸形响应清洗与可重试错误；回收站/marker/
+  pendingTurns 畸形条目过滤；manager 复制失败回退与 textarea 清理；ResizeObserver 缺/抛错降级；
+  RevertDock 恢复后切会话不污染新会话。
+- 测试：全量 1706 tests；修复 `perf-handfeel` 对 `runUserRevert` 新签名的抽取锚点；新增
+  `client-user-actions-slot.test.js`(9)、`extreme-load-robustness.test.js`(4)、`misuse-api-robustness.test.js`(12)、
+  `client-load-robustness.test.js`(13)。
+
+## 0.80.5 变更摘要
+
+- **服务端**：新增 `createExpansionBudget`/`chargeForwardShadowRange`，`foldSurfaceNodes` 按事件顺序对
+  正向区间宽度与反向凭据展开量共用全事件 4,000,000 上限、单事件 1,000,001；正向 `span > MAX_SPAN`
+  在 fold 抛 404（HTTP 409）与 hidden 同判；`derived-incremental`/`log-index-cache` 持久化并校验
+  `foldExpansionUsed`/`shadowExpansionUsed`/`expansionUsed`，超限或超 span 丢弃索引回退全量；
+  `/stage/commit` 幂等指纹纳入 stage 代际（kind/seq/upToSeq/createdAt/opId），不同 stage 复用 opId 409、
+  同 stage 重试仍幂等；幂等结果 `structuredClone` 深拷贝隔离（`set`/`get`/`run`/命中）。
+- **客户端**：`useUiPrefs` 仅对 `kind==='prefs'` 或无 kind 事件重读 `/prefs`；面板 `partialInfo`/新增
+  `searchPartial` 在切会话/关闭/失败时复位；合并 DeleteSessionDialog 增加 15s 超时（`ctx.config.deleteTimeoutMs`
+  可配）成功后广播 `dsh-message-ops:changed` `{kind:'session-delete'}`；`partialReason:'derive-degraded'`
+  专属提示 `panel.searchDegraded`（zh/en 同序 180 键）；`90-apply.js` active token 集合，仅最后一个 apply
+  释放共享注入器/xtab/草稿（HMR 身份比对保留）。
+- **存储/管理端**：批量回收根失败恢复的请求子代理不再计 skipped，按自身 expectedTitle 重新执行
+  （deleted/failed，保持 `deleted+failed+skipped+degraded=total`）；`buildLineageIndex` 新增可选
+  `maxSessions` 与 `truncated`，批量结果发出 `lineage-depth-truncated`（含 5000 扫描上限截断）；
+  manifest `<project>`/session 段校验（非空、非 `.`/`..`、无 NUL/控制字符、≤255 bytes）；corrupt
+  pending-move purge 返回 409 保留条目/文件并说明原因；无载荷 corrupt 条目 purge 的 warnings 明示
+  sessions 文件保留；sessions/trash 根与条目/子目录/恢复链统一 lstat 拒绝 symlink；产出的 symlink→目录
+  保持 403 `not-a-file` fail-closed（测试锁定）。
+- **CI/文档闸/测试**：`verify-endpoint-docs.mjs` 新增扫描 `src/merged/**` 的 `/session-manager/api` 方法与
+  白名单，README 补齐合并端点行，新增 `test/gates-endpoint-merged.test.js`（7 条，负控必红）；
+  `test/audit-lv2.test.js` 宿主交叉校验改 `findHost()` + 显式 skip；0.4 隔离真机（Chrome MCP）面板
+  6 条消息/0 rolled back、console 0 error/0 warn。
+- 验证：全量 `npm test`（带 `DSH_040_HOST`）1668 pass / 0 fail / 0 skip；三闸 PASS；`bench:gate` 14/14；
+  宿主契约三模式与 CI host-contract 见报告。
+
+## 0.80.4 变更摘要
+
+- **服务端**：`foldSurfaceNodes`/`derived-incremental`/`log-index-cache` 的反向 `sourceEventSeqs` 统一
+  复用 `expandEditSourceSeqs`（pair 展开/去重/单事件预算/跨 marker 累计预算）；`markerShadowedSeqs`
+  正向按数值区间、反向宽松凭据，与 hidden 一致且畸形凭据不再让读路径 500；工具 `search` 对
+  `partialReason:'derive-degraded'` 输出专属不完整提示。
+- **客户端**：RevertDock 确认条在标记清空/重建时复位（不自动重新武装危险确认）；搜索跨标签页
+  `/messages` 失败后仍重跑查询（不再永久「搜索中」）；回收站共享 store 在途期间强制刷新补发不丢；
+  `seqOfBlock` 仅接受规范非负整数；补 manager `Dialog` 独立真执行测试。
+- **存储/管理端**：legacy `pending-move`（缺 `dirs`）清单 purge/sweep/过期清理按 sessionId 定位；
+  purge 根运行期失败/降级在错误与 warnings 点名已永久删除子代理；管理端删除先非破坏预检根 live
+  可摘除（不可摘除子代理零改动）；0.4 `reserveDeletion` 对自身 detach 关闭竞态做有界重试（外部
+  冲突仍 409 并说明 live 已摘需重开）；根失败消息列出已永久删除子代理。
+- **CI/测试**：新增 `host-contract` job（Node 24，matrix 0.3.0-rc.3 / 0.4.0-alpha.1），安装契约测试
+  所需最小宿主子包集合（约 64 包 / 35MB），通过 `DSH_HOST` 运行 7 核心契约 + `host-gate-edit-marker`
+  （75/75）与 0.4 `package-compat-range`（4/4），`scripts/check-host-contract-tap.mjs` 强制 skip=0；
+  `test/_host.js` 去掉 `/opt`、`/tmp` 硬编码，条件宿主断言改显式 skip。
+- 验证：全量 `npm test`（带 `DSH_040_HOST`）1637 pass / 0 fail / 0 skip；三闸 PASS；`bench:gate` 14/14；
+  本地两端最小宿主契约 75/75×2 + 4/4；CI 双矩阵与 host-contract 双宿主见报告。
+
+## 0.80.3 变更摘要
+
+- **服务端**：`expandEditSourceSeqs`/`expandSourceSeqs` 去重并加单事件/全事件展开预算（超限 409）；
+  尾窗 `deriveTailFallback` 标记 `degraded`，`/search` 返回 `partial:true, partialReason:'derive-degraded'`；
+  own 反向 `sourceEventSeqs` 统一展开 `[start,end]` pair（hidden/restore 候选一致）；`/search` 结果补 `time`。
+- **客户端面板/贴条/搜索**：RevertDock 丢弃确认条初始焦点/Tab 陷阱/Esc/焦点归还，`aria-controls` 仅展开时输出；
+  `staged` 带 sessionId 且切会话/回收站/stage 状态失败时清残留；搜索按 query 戳防旧结果/竞态并在刷新后重跑；
+  剪贴板失败不谎报成功；restore/discard/`/redo` 统一走 `postWithLockRetry` + 稳定 opId；清理重复 title 与
+  待触发 timer。
+- **客户端生命周期/合并客户端**：注入器卸载/HMR 安全 dispose（不误杀新实例）、关闭 xtab 通道；`__stagedDrafts`
+  TTL/上限/会话删除清理；`__inputActionsBySession` 引用计数；回收站共享 store 单飞/防双份请求/5 分钟兜底续约；
+  合并删除/设置弹窗焦点陷阱/inert/Esc/归还焦点、tabs roving tabindex 与 aria 关联、hooks 顺序修复、
+  超时/HTTP 错误本地化与 locale 时间；`data-mops-seq` 缺失不再误当 0，`ensureActionsHost` 使用
+  `isCredibleActionsRow`。
+- **存储/管理端**：live 无目录会话 purge 确认回退（严格标题校验保留）；管理端 `unarchive` 校验真实移除；
+  产出文件删除 `lstat` 只删 symlink 本身、`pruneEmptyDirs` 仅删本次新变空目录；回收站 manifest 形状校验 +
+  corrupt 条目元数据清理/恢复；批量删除汇总按请求项口径（新增 `rewinds`/`sides`/`degraded`/`descendantFailed`/
+  `deferred`）；`origin:'rewind'/'side'` 不再归为 fork；`metaAttempts` 归一化；symlink 会话目录统一 `lstat` 拒绝。
+- 验证：全量 `npm test` 1613 pass / 0 fail / 0 skip；三闸 PASS；`bench:gate` 14/14；宿主契约 67/67×3；
+  GitHub CI 双 Node 矩阵绿；详见 [验证报告](docs/verification/2026-12-25-0.80.3-remaining-p2.md)。
+
+## 0.80.2 变更摘要
+
+- **编辑线**：官方 prompt 发送被拒改为独立重试浮条（`#dsh-message-ops-edit-retry`，重试只重发不
+  二次 `/edit`、可放弃并刷新到已编辑状态；**不再回填 composer 草稿**）；本地乐观遮蔽按
+  `edit/revert` 归属更新并保留缓存行 `editShadowed`/`ownShadowed`；面板直接回滚/删除/stage/
+  commit 与 `applyStageToRows` 正确维护归属与计数；`stage` 摘要纳入缓存；保存中拒绝切换消息
+  编辑、结算不误关其它消息编辑器；铅笔 busy 标志/单次请求去重；steering 重建与 rehydrate 修复；
+  回撤贴条「已回撤」计数只计回滚/删除归属。
+- **服务端**：修复增量缓存与并发宿主追加快照竞态（P0）、写后自检与大尾帧校验盲区（P0）；
+  `withOpId` 幂等键纳入路由/会话/参数并合并在途请求；agent 工具 `text` 不再泄露被遮蔽原文；
+  live `planRevert` 对 system 头节点单节点也拒绝；增量摘要纳入 `editShadowed`/`ownShadowed`
+  等归属字段；`restoreProgress` 反向无凭据对齐；own/edit marker 身份互斥；`readSessionPrefix`
+  撕裂尾容错；空事件日志 `cursor:null`；edit marker 作目标的 409 文案修正。
+- **DSH 0.4 / 生命周期**：workspace 元数据清理与恢复优先走 `workspaceRegistry` 官方 API
+  （修复 0.4 内存实体缓存不一致/幽灵会话）；跳过 `~deleting-*` 残留避免父会话删除 404；
+  `workspaceRoots` 覆盖 0.4 环境全部目录资源；级联删除根预检与失败补偿（永久删除不先丢子代理）；
+  `purgePending` 过期清理执行真实 purge；`restoreTrash` archive 模式 registry 缺失 409 且
+  投影恢复顺序修正；清理脚本补齐测试前缀；`deleteSession`/`DSH_HOME` 统一修复。
+- **GitHub CI**：合并的 session-manager/session-delete 不再顶层静态导入宿主包（`schemastery`/
+  `dsh-tools` 改为可选/按需动态加载），无 `node_modules` 的 GitHub runner 上 `ci.yml` 双
+  Node 22/24 矩阵恢复绿色。
+- 验证：全量 `npm test` 0 fail / 0 skip；三闸与 `bench:gate` 14/14；隔离 0.3/0.4 宿主与真实
+  web profile 复核见 [验证报告](docs/verification/2026-12-25-0.80.2-bugfix-round.md)。
+
+## 0.80.1 变更摘要
+
+- **遮蔽归属三分，修复面板「已回滚」计数失真**：`/api/message-ops/messages` 行新增
+  `ownShadowed`（本插件回滚/删除标记遮蔽），与 `editShadowed` 互斥（edit 优先）；顶层
+  `shadowedCount` 只计回滚/删除、`editShadowedCount` 计编辑替换、新增 `hostShadowedCount`
+  计宿主压缩/系统重写；`shadowed` 行字段仍表示任一 replace 遮蔽。真实会话
+  `session-d8f0e19c…` 的「已回滚」口径从 285 行修正为 8 行（其余 277 行为宿主压缩/重写）。
+  派生对象新增 `ownShadowed` Set（增量派生同步校验/合并）；`/search` 结果新增 `ownShadowed`。
+- **面板三分徽标与筛选文案**：宿主压缩行显示「宿主压缩」（Compacted），编辑替换行「已编辑替换」，
+  回滚/删除行「已回滚」；筛选开关文案「含已回滚」→「含已隐藏」；旧 payload 缺 `ownShadowed`
+  时仍按「已回滚」回退。
+- **文案与工具清理**：清理 README/注释中「编辑并回撤重发/发送并回撤/撤销并发送」等旧术语；
+  删除 `message_ops` 工具 `renderResult` 中不可达的 `case 'edit'`（工具不暴露 edit，编辑仅 UI/HTTP）。
+- 验证：全量 `npm test` 0 fail / 0 skip；三闸与 `bench:gate` 14/14；宿主契约测试在 0.3.0-rc.3 与
+  0.4.0-alpha.1 双跑通过；0.3/0.4 隔离宿主与真实 3080 宿主复核见
+  [验证报告](docs/verification/2026-12-24-0.80.1-shadow-attribution.md)。
+
+## 0.80.0 变更摘要
+
+- **「笔」成为独立编辑线**：新增 `POST /api/message-ops/edit` 与独立编辑标记
+  （`[消息编辑]`、`data.opsMarker:'message-ops/edit/v1'`，仍是 `system/message + surfaceOp replace`）；
+  编辑不再调用 `/api/message-ops/revert`、不写回滚标记、不进出回撤 dock、不计入面板
+  「已回滚」（被编辑替换的行标「已编辑替换」）、不可被 `/restore` 恢复。客户端改为
+  `sendEditAndResend`：`/edit` → 官方 `prompt(...,'queue')`；文案去回撤化（「编辑并重新发送」/
+  「保存并发送」等），保留「不是删除、原文仍在本地会话文件、界面不提供恢复」的诚实告知。
+  旧版本写下的 `[消息回滚]` 标记保持回撤语义、可恢复。
+- **回撤贴条固定在输入卡正上方**：`conversation.input.dock` 注册 `order` 从 10 提到 100
+  （官方最大 20），永远是输入卡前最后一条 dock；`.mopsRd` 宽度改为官方 dock 公式
+  `calc(100% - 2*side-clearance - 4*dock-inset)` / `max-width: calc(card-max-width - 4*dock-inset)`
+  + `box-sizing:border-box`，不再超出输入卡左右（实测 1295 宽右栏开：输入卡 393px、
+  贴条 361px，与 Goal/Timeline 对齐）；采用官方卡片外观（`--dsw-specific-menu` +
+  `--dsw-elevation-panel` + 0.5px hairline），并中和紧邻 QueueDock 的负 margin 防止重叠。
+- **DSH 0.4.0-alpha.1 兼容**：`engines.dsh` 声明 `^0.3.0-alpha.1 || ^0.4.0-alpha.1` 并放宽
+  peers；修复 0.4 workspace v3 移除 `Workspace.path` 导致的 `workspaceRoots` 崩溃
+  （回退 `registry.environments.mainDirectory(defaultEnvironmentId)`）；删除死的
+  `dsh.client.inject`。0.3.0-rc.3 与 0.4.0-alpha.1 双版本隔离真机验证；真实宿主保持
+  0.3.0-rc.3。
+- **宿主契约测试基线修复**：`test/_host.js` 识别 `/opt/dsh-*` 与 `DSH_HOST`；
+  `foldSurface`/`Session` 改从 `dsh-session-store` 加载；宿主/契约测试恢复执行。
+- 测试：新增 `test/edit-independent-line.test.js`、`test/client-edit-independent-line.test.js`、
+  `test/client-dock-layout.test.js`、`test/workspace-roots-compat.test.js`、
+  `test/package-compat-range.test.js`、`test/host-gate-edit-marker.test.js`；全量
+  `npm test` 0 fail。
+
+## 0.79.1 变更摘要
+
+- **视觉审计修复**：
+  - 行内动作按钮（回滚 / 编辑 / 撤回）的 `:focus-visible` 焦点环从
+    `--dsw-alias-border-l2`（浅色 10% 黑 / 深色 12% 白，实测对比度约 1.2:1 / 1.5:1）
+    改为 `--dsw-alias-brand-primary`（真机浅色 `#0f1115` / 深色 `#f9fafb`，2px 轮廓 +
+    1px 偏移），键盘聚焦清晰可见。
+  - 本地提交回显（`data-pending-steering` + `data-submission-echo`）悬停时不再注入
+    撤回按钮，也不再被当成用户消息注入回滚 / 编辑按钮或 `data-mops-unmatched`。
+  - 面板元信息小字（轮标签、会话 id chip、副标题统计、序号、时间）、内联编辑提示、
+    回撤贴条预览/丢弃链接、合并设置页会话管理与删除弹窗的小字，从 `label-tertiary`
+    （真机浅色 3.71:1，Lighthouse 判红）升到 `label-secondary`（5.8:1），
+    浅色主题达到 WCAG AA 4.5:1；图标类保持 `label-tertiary`（非文本 3:1 已满足）。
+- **行为/性能修复**：
+  - 撤回目标优先取气泡最近的 `[data-conversation-session]` 容器（多面板或切换瞬间
+    不再依赖 dock 缓存而串会话）。
+  - `ensurePendingWithdrawBtn` 对已注入按钮走早返回，只在按钮缺失时清理旧标记与
+    查询动作行；悬停单次成本约 68µs → 43µs（含宿主监听），1000 条 pending 的
+    滚动扫描 p50 约 19.3ms → 11.5ms。
+- 测试：`test/client-pending-steering-withdraw.test.js` 14 条、面板 a11y 新增
+  元信息对比度 1 条、`test/client-visual-audit-0791.test.js` 1 条；全量 `npm test`
+  1393 tests / pass 1374 / fail 0（19 skipped）。
+  真机隔离 profile（DSH 0.3.0-rc.3）复验：浅/深主题、中/英文、桌面/移动端渲染正常，
+  焦点环实测 `rgb(15,17,21)`（浅）/`rgb(249,250,251)`（深），Lighthouse 面板打开时
+  `color-contrast` 通过；官方宿主/插件文件未修改。
+  详见 [视觉与性能审计报告](docs/verification/2026-12-22-0.79.1-visual-perf-audit.md)。
+
+## 0.79.0 变更摘要
+
+- **待发送插话（pending steering）可撤回**：运行中插话（`next-step` 队列）渲染出的
+  `data-pending-steering` 气泡此前只有 Copy、没有撤回入口（官方 QueueDock 只管
+  `next-turn` 队列）。本插件在气泡的动作行注入「撤回」按钮，点击后用官方
+  `session/state` 查到 pending 的 `placement:"steering"` 项，再调
+  `session/updateQueue` 的 `{kind:"remove"}` 撤回（即宿主 `agent.inbox.remove`，
+  写 `agent/inbox/spliced {outcome:"canceled"}`）。**不修改官方宿主或官方插件文件**。
+- 匹配规则：优先按气泡文本与队列项文本精确匹配；同文本多条时按 DOM 顺序对应；
+  文本不一致但气泡数与 steering 队列项数相等时按顺序对应；匹配不到时提示
+  「找不到对应的待发送插话」，不发 `updateQueue`。
+- 交互细节：请求在途禁用按钮防重复提交；`session/queue-item-not-found` 提示
+  「已发送或已被撤回」；`session/state` 失败显示错误；本地提交回显
+  （`data-submission-echo`）不注入撤回按钮；pending 气泡不再误注入回滚/编辑按钮。
+- 测试：`test/client-pending-steering-withdraw.test.js` 11 条；隔离 profile 真机验证
+  「注入按钮 → 点击 → 气泡消失 / 队列清空 / toast」通过。
+
 ## 0.78.1 变更摘要
 
 - **同步上游 0.78.0 + 本 fork 0.77.5**：两条线自 0.77.4 分叉 —— 上游做「删除级联子代理」，
@@ -2708,6 +3423,12 @@ Node 22/24 上跑 20k 事件档并设 200ms 宽松上限（本地 revert 批 1.5
 - 同一 `DSH_HOME` 起**两个宿主进程**并对同一会话做消息级写，宿主本身不阻止：
   0.59.0 已能检测到被写坏的日志并拒绝继续写（409），但**不会**替用户修复；
   多实例场景请只让一个实例写消息级操作。
+- **0.4 quiet archive** 跳过其他监听 `workspace/session-archived` 的插件（0.4 全套检索仅
+  worktree 一个监听者）；legacy 恢复原归档状态（无 registry 的原生 `archiveSession` 语义）
+  仍走官方归档，可能触发 worktree 清理；用户主动归档保持宿主语义。
+- 0.4 `session/list` 返回全部会话（含已归档）；侧栏隐藏由 workspace feed 的
+  `archivedSessionIds` 决定。归档、worktree 回收与跨进程锁均以**单机单宿主**为前提，
+  跨节点/远程执行宿主不在本轮验证范围。
 - 超大会话（日志压缩后 > `config.maxLogBytes`）仍走只读尾窗：写操作 413、`/text` 窗口外 413。
 - 宿主主题令牌层的对比度（如 `state-warn-primary` 被宿主自己当正文处 1.99:1）属宿主设计系统，
   本插件只覆盖自己的横幅/小字；disabled 按钮 2.27:1 属 WCAG 非活动组件豁免。

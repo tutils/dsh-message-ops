@@ -17,29 +17,27 @@
  * restore 必须能重放全部候选；最终日志用安装版宿主校验器验格式。
  */
 import test from 'node:test'
+import { makeTempDir } from './_tmp.js'
 import assert from 'node:assert/strict'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 
-process.env.DSH_HOME = fs.mkdtempSync(path.join(os.tmpdir(), 'mops-empty-notice-'))
+process.env.DSH_HOME = makeTempDir('mops-empty-notice-')
 const HOME = process.env.DSH_HOME
 
 const { encodeSessionFile, readSessionFileAsync } = await import('../src/session-file.js')
 const { restoreProgress, planRestore, restoreNoticeInfo, buildRestoreNoticeEvent } = await import('../src/ops-core.js')
 const { applyScriptLive, buildRestoreScript, materializeDisk } = await import('../src/ops-write.js')
 const { _internals } = await import('../src/index.js')
-const { findHost } = await import('./_host.js')
+const { findHost, loadHostModules } = await import('./_host.js')
 
 // ── 宿主校验器（缺失时相关断言 skip，与 dock-restore-audit / host-gate 同口径）──
 const HOST_INFO = findHost()
 const HOST_PRESENT = !!(HOST_INFO.root && fs.existsSync(`${HOST_INFO.root}/node_modules/@deepseek-ai/dsh-session/lib/index.js`))
 let validateHost = null
 if (HOST_PRESENT) {
-  const load = rel => import(`${HOST_INFO.root}/node_modules/@deepseek-ai/${rel}`)
-  const { sessionFormatCatalog } = await load('dsh-session-format-catalog/lib/index.js')
-  const { restoreReleasedV4Artifact, assertV4RowAdmission } = await load('dsh-session-format-v3-to-v4/lib/index.js')
-  const { KNOWN_SESSION_EVENT_TYPES, adoptSessionEvent } = await load('dsh-session/lib/index.js')
+  const { sessionFormatCatalog, restoreReleasedV4Artifact, assertV4RowAdmission, KNOWN_SESSION_EVENT_TYPES, adoptSessionEvent } = await loadHostModules(HOST_INFO.root)
   validateHost = header => events => {
     for (const row of events) assertV4RowAdmission(row, KNOWN_SESSION_EVENT_TYPES)
     const restore = sessionFormatCatalog.createRestore(header, { recovery: 'strict', validation: 'transformed' })
@@ -48,7 +46,7 @@ if (HOST_PRESENT) {
     for (const event of events) adoptSessionEvent(event)
   }
 }
-const hostSkip = HOST_PRESENT ? false : `host validators not found: ${HOST_INFO.root}`
+const hostSkip = HOST_PRESENT ? false : `host validators not found: ${HOST_INFO.root ?? 'null'} (set DSH_HOST)`
 
 const BASE = 1790000000000
 const ev = (seq, type, data, extra) => ({ type, seq, time: BASE + seq, data, ...(extra || {}) })
@@ -166,9 +164,17 @@ test('(b) upTo 早于候选且仍有两轮待恢复：文案说「仍待恢复/�
 
   const { events: finalEvents } = await readSessionFileAsync(logPath)
   assert.equal(restoreProgress(finalEvents, 15).complete, true, '全部恢复后 marker 完成')
-  // 最终日志用一个真宿主校验器验格式（notice 含附加字段/重放窗口都必须合法）
-  if (validateHost) validateHost(header(sid))(finalEvents)
-  else console.warn('[test] 宿主校验器不可用，跳过日志格式校验: ' + hostSkip)
+})
+
+test('宿主契约：(b) 空重放并最终恢复后的完整日志通过宿主校验器', { skip: hostSkip }, async () => {
+  const { sid, logPath } = seed(twoPendingTurns(), 'host-case-b')
+  const ctx = idleCtx()
+  const first = await _internals.opsRestore(ctx, sid, 15, 2)
+  assert.equal(first.ok, true)
+  const second = await _internals.opsRestore(ctx, sid, 15)
+  assert.equal(second.ok, true)
+  const { events } = await readSessionFileAsync(logPath)
+  validateHost(header(sid))(events)
 })
 
 test('(a) 整段无可重放内容：保留停用语义并带 stopped:true（且只在这一种出现）', () => {

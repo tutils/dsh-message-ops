@@ -32,13 +32,14 @@
  * 宿主混流 60 组（每组 50–200 事件 + 3–5 个写批次）。目标整文件 < 5s。
  */
 import test from 'node:test'
+import { makeTempDir } from './_tmp.js'
 import assert from 'node:assert/strict'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { isDeepStrictEqual } from 'node:util'
 
-process.env.DSH_HOME = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-msgops-derived-fuzz-'))
+process.env.DSH_HOME = makeTempDir('dsh-msgops-derived-fuzz-')
 
 const { _internals } = await import('../src/index.js')
 const { applyDerivedBatch, derivedTextsOf, NotIncrementalError } = await import('../src/derived-incremental.js')
@@ -518,7 +519,7 @@ function feedFromEmpty(events, sizes, onStep) {
 
 /** 逐字段对拍；返回第一个不一致的字段名（null = 完全一致）。 */
 function parityField(full, fullTexts, inc, incTexts) {
-  for (const field of ['messages', 'shadowed', 'turnEndSeq', 'sessionTitle']) {
+  for (const field of ['messages', 'shadowed', 'ownShadowed', 'editShadowed', 'turnEndSeq', 'sessionTitle']) {
     if (!isDeepStrictEqual(full[field], inc[field])) return field
   }
   if (!isDeepStrictEqual(fullTexts, incTexts)) return 'texts'
@@ -688,8 +689,10 @@ test('随机流对拍：从空状态分批增量 ⇒ 与一次性全量派生逐
       `seed ${seed}：planRevert / planRestore 判定随派生来源改变`,
     )
   }
-  // 指标只记录，不做硬门（CI 抖动）；规范目标是整文件 < 5s。
-  assert.ok(Date.now() - started < 15000, '220 组对拍耗时异常（>15s）')
+  // 指标只记录，不做性能硬门（CI/高负载抖动：loadavg≈10 实测 9.5s，空闲 1.1s）；
+  // 这里只保留一个宽松的挂死/数量级退化保护，避免 220 组被意外改成 O(n²) 后无限跑。
+  const FUZZ_HANG_GUARD_MS = 120_000
+  assert.ok(Date.now() - started < FUZZ_HANG_GUARD_MS, `220 组对拍耗时异常（>${FUZZ_HANG_GUARD_MS / 1000}s）`)
 })
 
 // ---------------------------------------------------------------------------

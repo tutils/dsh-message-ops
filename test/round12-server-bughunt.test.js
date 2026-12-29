@@ -17,19 +17,19 @@
  * 宿主校验器用 test/_host.js 探测的安装版宿主；缺失时相关用例 skip（不硬红）。
  */
 import test from 'node:test'
+import { makeTempDir } from './_tmp.js'
 import assert from 'node:assert/strict'
 import crypto from 'node:crypto'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
-import { pathToFileURL } from 'node:url'
 
-const HOME = fs.mkdtempSync(path.join(os.tmpdir(), 'mops-round12-bughunt-'))
+const HOME = makeTempDir('mops-round12-bughunt-')
 process.env.DSH_HOME = HOME
 
 const { encodeSessionFile, readSessionFile, checkEventSeqDensity } = await import('../src/session-file.js')
 const { apply, _internals, createMessageOpsTool } = await import('../src/index.js')
-const { findHost } = await import('./_host.js')
+const { findHost, loadHostModules, restoreDetachedSession } = await import('./_host.js')
 
 const MODEL = { kind: 'model', provider: 'round12', model: 'round12' }
 const BASE = 1790000000000
@@ -80,15 +80,22 @@ const framesOf = file => readSessionFile(file).events.length
 // 宿主校验器（缺失时 skip）：格式 → 运行时 → 模型三层
 // ---------------------------------------------------------------------------
 const HOST_INFO = findHost()
-const HOST = HOST_INFO.root ?? (process.env.DSH_HOST || '/opt/dsh-0222')
-const HOST_PRESENT = fs.existsSync(`${HOST}/node_modules/@deepseek-ai/dsh-session/lib/index.js`)
-const hostSkip = HOST_PRESENT ? false : 'host checkout not found (set DSH_HOST)'
-let sessionFormatCatalog, restoreReleasedV4Artifact, assertV4RowAdmission, KNOWN_SESSION_EVENT_TYPES, adoptSessionEvent, foldSurface, Session
+const HOST = HOST_INFO.root
+const HOST_PRESENT = !!HOST && fs.existsSync(`${HOST}/node_modules/@deepseek-ai/dsh-session/lib/index.js`)
+const hostSkip = HOST_PRESENT ? false : `host checkout not found: ${HOST ?? 'null'} (set DSH_HOST)`
+let sessionFormatCatalog, restoreReleasedV4Artifact, assertV4RowAdmission, KNOWN_SESSION_EVENT_TYPES, adoptSessionEvent, foldSurface, Session, checkSessionLog, ArraySessionData
 if (HOST_PRESENT) {
-  const load = rel => import(pathToFileURL(`${HOST}/node_modules/@deepseek-ai/${rel}`).href)
-  ;({ sessionFormatCatalog } = await load('dsh-session-format-catalog/lib/index.js'))
-  ;({ restoreReleasedV4Artifact, assertV4RowAdmission } = await load('dsh-session-format-v3-to-v4/lib/index.js'))
-  ;({ KNOWN_SESSION_EVENT_TYPES, adoptSessionEvent, foldSurface, Session } = await load('dsh-session/lib/index.js'))
+  ;({
+    sessionFormatCatalog,
+    restoreReleasedV4Artifact,
+    assertV4RowAdmission,
+    KNOWN_SESSION_EVENT_TYPES,
+    adoptSessionEvent,
+    foldSurface,
+    Session,
+    checkSessionLog,
+    ArraySessionData,
+  } = await loadHostModules(HOST))
 }
 /** 宿主四校验器 + 派生（返回 fold 节点供 live 面对拍）。 */
 function hostValidate(header, events) {
@@ -99,7 +106,7 @@ function hostValidate(header, events) {
   restoreReleasedV4Artifact(artifact, KNOWN_SESSION_EVENT_TYPES)
   for (const event of artifact.events) adoptSessionEvent(event)
   const folded = foldSurface(artifact.events)
-  const session = Session.fromRestore(artifact.header.id, artifact.events, artifact.header, artifact.inheritedEventCount, 'detached')
+  const session = restoreDetachedSession({ Session, checkSessionLog, ArraySessionData }, artifact.header, artifact.events, artifact.inheritedEventCount)
   return { artifact, folded, derived: session.deriveMessages() }
 }
 
@@ -460,12 +467,14 @@ test('live / disk 派生逐字段一致（同一事件集 + 宿主真实 fold �
     sessions: { get: id => (id === sid ? liveSession : undefined), list: () => [liveSession] },
     get: name => (name === 'sessions' ? liveCtx.sessions : undefined),
   }
-  const KEY = ['seq', 'role', 'type', 'turn', 'step', 'marker', 'shadowed', 'visible', 'committed', 'restoreComplete', 'superseded', 'turnStartSeq', 'id', 'time', 'replayed', 'replayedFrom', 'syntheticTurn', 'pendingTurns', 'range']
+  const KEY = ['seq', 'role', 'type', 'turn', 'step', 'marker', 'shadowed', 'ownShadowed', 'editShadowed', 'visible', 'committed', 'restoreComplete', 'superseded', 'turnStartSeq', 'id', 'time', 'replayed', 'replayedFrom', 'syntheticTurn', 'pendingTurns', 'range']
   const project = out => ({
     messages: out.messages.map(m => Object.fromEntries(KEY.map(k => [k, m[k]]))),
     total: out.total,
     visibleCount: out.visibleCount,
     shadowedCount: out.shadowedCount,
+    editShadowedCount: out.editShadowedCount,
+    hostShadowedCount: out.hostShadowedCount,
     markerCount: out.markerCount,
     turnEndSeq: out.turnEndSeq,
     cursor: out.cursor,

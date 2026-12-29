@@ -7,7 +7,18 @@
  */
 
 import { zstdCompressSync } from 'node:zlib'
-import { constants as fsConstants, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { createHash } from 'node:crypto'
+import {
+  constants as fsConstants,
+  closeSync,
+  fstatSync,
+  openSync,
+  readSync,
+  renameSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from 'node:fs'
 import { open as openFile, truncate as truncateFile, stat as statFile } from 'node:fs/promises'
 import {
   isSessionId,
@@ -16,7 +27,7 @@ import {
   readSessionFileAsync,
   readSessionHeader,
   listMessages,
-  computeShadowed,
+  computeShadowAttribution,
   messageText,
   messageTextFull,
   collapsedSnippet,
@@ -33,6 +44,7 @@ import {
 import {
   applyScriptLive,
   buildCommitScript,
+  commitNoticeText,
   buildRestoreScript,
   materializeDisk,
 } from './ops-write.js'
@@ -49,6 +61,7 @@ import {
   planRevert,
   planDelete,
   isMarkerEvent,
+  markerTargetRejection,
   planRestore,
   restoreProgress,
   pendingRestoreTurns,
@@ -101,6 +114,7 @@ import {
 import { readPrefs, writePrefs, TRASH_LOCATIONS } from './prefs.js'
 import {
   DEFAULT_STAGE_COMMIT_DELAY_MS,
+  MAX_STAGE_FILE_BYTES,
   STAGE_MAX_AGE_MS,
   bareStageId,
   clearStage,
@@ -126,7 +140,7 @@ import {
 // deleteSessionToTrash 单条实现，不另写一套删除流水线）。
 import { deleteSessionsBatch } from './session-batch.js'
 // 0.68.2（幂等）：写操作可以安全重试 —— 「已成功但响应丢了」的重试直接返回首次结果。
-import { OpIdStore } from './opid-store.js'
+import { OpIdStore, OpIdConflictError, cloneIdempotentResult } from './opid-store.js'
 // 0.57.0（error-surface）：错误映射与文案单点在 errors.js —— 这里不再自己写一套，
 // 否则同一个原因在回收站/写路径/工具面上会长出不同的状态码与措辞。
 import {
@@ -214,9 +228,19 @@ async function readSessionLog(logPath, action = 'read the session log') {
 }
 
 function sendJson(res, status, body, extraHeaders) {
-  const payload = JSON.stringify(body)
+  if (!res || res.headersSent === true || res.writableEnded === true || res.destroyed === true) return
+  let finalStatus = status
+  let payload
+  try {
+    payload = JSON.stringify(body)
+  } catch (error) {
+    console.error('[message-ops] response serialization failed:', String((error && error.message) || error))
+    finalStatus = 500
+    payload = JSON.stringify({ ok: false, error: 'internal error (details in the dsh server log)' })
+  }
+  if (payload === undefined) payload = 'null'
   // 会话内容属敏感数据：禁止中间层/浏览器缓存，并阻止内容嗅探。
-  res.writeHead(status, {
+  res.writeHead(finalStatus, {
     'content-type': 'application/json; charset=utf-8',
     'cache-control': 'no-store',
     'x-content-type-options': 'nosniff',
@@ -226,6 +250,14 @@ function sendJson(res, status, body, extraHeaders) {
 }
 
 const MAX_BODY_BYTES = 1024 * 1024 // 评审 P2：无上限的 body 缓存可打爆进程
+/** 请求体总读取时限（毫秒）：慢速/半关闭流不能永久占住 handler。 */
+const BODY_READ_TIMEOUT_MS = 30_000
+/** 运行期可调（仅测试钩子；生产默认 30s 不变）。 */
+let __bodyReadTimeoutMs = BODY_READ_TIMEOUT_MS
+/** 超限后最多继续排空这么多字节，超过则停止读取并关闭连接。 */
+const BODY_DRAIN_LIMIT_BYTES = 4 * 1024 * 1024
+/** JSON 最大嵌套深度：避免后续递归指纹/处理栈溢出。 */
+const MAX_JSON_DEPTH = 64
 
 /**
  * 请求体形状非法时的统一文案（0.57.0 error-surface）。
@@ -236,23 +268,246 @@ const MAX_BODY_BYTES = 1024 * 1024 // 评审 P2：无上限的 body 缓存可打
  */
 const INVALID_BODY_COPY = 'invalid request body: expected a JSON object with sessionId/seq fields'
 
-async function readJsonBody(req) {
+function declaredContentLength(req) {
+  const raw = req && req.headers ? req.headers['content-length'] : undefined
+  if (typeof raw !== 'string' && typeof raw !== 'number') return undefined
+  const text = String(raw).trim()
+  if (!/^\d+$/.test(text)) return undefined
+  const value = Number(text)
+  return Number.isSafeInteger(value) ? value : Number.MAX_SAFE_INTEGER
+}
+
+/**
+ * 请求是否声明了尚未消费的请求体（content-length > 0 或 chunked）。
+ * 前置拒绝（415/405/401/403）未读取 body 时必须回 Connection: close，
+ * 否则慢/未发完的 body 会占住 keep-alive 连接直到 Node 自身超时。
+ * @param {object} req HTTP 请求
+ * @returns {boolean} 有未消费请求体时为 true
+ */
+function hasRequestBody(req) {
+  const headers = req && req.headers
+  if (!headers || typeof headers !== 'object') return false
+  const encoding = headers['transfer-encoding']
+  if (encoding !== undefined && String(encoding).trim() !== '') return true
+  const length = headers['content-length']
+  if (length === undefined) return false
+  const text = String(length).trim()
+  return text !== '' && text !== '0'
+}
+
+function earlyRejectHeaders(req) {
+  return hasRequestBody(req) ? { connection: 'close' } : undefined
+}
+
+const BODYLESS_METHODS = new Set(['GET', 'HEAD', 'OPTIONS'])
+
+/**
+ * 无需请求体的方法（GET/HEAD/OPTIONS）却声明了 body 时，强制关闭连接。
+ *
+ * GET/HEAD/OPTIONS 的 handler 不读取 body；Node 的 HTTP parser 会继续等待/解析该
+ * body，连接停在 keep-alive 上会被未发完的 body 占住，或把后续请求字节当作 body
+ * 消费（keep-alive 污染）。回 `Connection: close` 并关闭 socket，既不消费不可信
+ * body，也不影响正常无 body 的 GET（保持 keep-alive）。
+ * @param {object} req HTTP 请求
+ * @param {object} res HTTP 响应
+ * @returns {void}
+ */
+function guardBodylessRequest(req, res) {
+  if (!req || !BODYLESS_METHODS.has(req.method) || !hasRequestBody(req)) return
+  if (res && typeof res.setHeader === 'function') {
+    try { res.setHeader('connection', 'close') } catch { /* headers already sent: best effort */ }
+  }
+  if (res && typeof res === 'object') {
+    try { res.shouldKeepAlive = false } catch { /* 旧/桩响应对象没有该属性：忽略 */ }
+  }
+}
+
+function bodyError(message, status, closeConnection) {
+  const error = new OpsError(message, status)
+  if (closeConnection) error.closeConnection = true
+  return error
+}
+
+function jsonDepthExceeds(value, maxDepth) {
+  const stack = [[value, 0]]
+  while (stack.length > 0) {
+    const [node, depth] = stack.pop()
+    if (node === null || typeof node !== 'object') continue
+    if (depth >= maxDepth) return true
+    if (Array.isArray(node)) {
+      for (const item of node) stack.push([item, depth + 1])
+    } else {
+      for (const key of Object.keys(node)) stack.push([node[key], depth + 1])
+    }
+  }
+  return false
+}
+
+/**
+ * 把单个请求参数值规范化压入 `out`（迭代实现，不依赖调用栈）。
+ *
+ * 与旧递归 `canonical` 保持逐字节一致的输出；对象键排序、`sessionId` 双拼写
+ * 归一只作用于对象属性（数组元素不做 sessionId 归一）。超深嵌套与循环引用抛
+ * 受控 400（与 HTTP 的 `MAX_JSON_DEPTH` 对齐），不会 RangeError 落 500。
+ * @param {unknown} root 参数值
+ * @param {number} startDepth 起始深度（顶层 body 的字段为 1）
+ * @param {string[]} out 输出片段数组
+ * @returns {void}
+ */
+function canonicalOpIdValue(root, startDepth, out) {
+  const canonicalScalar = value => (typeof value === 'string' ? bareStageId(value).toLowerCase() : value)
+  const stack = [{ type: 'value', value: root, depth: startDepth, inArray: false }]
+  const ancestors = new Set()
+  while (stack.length > 0) {
+    const item = stack.pop()
+    if (item.type === 'exit') {
+      ancestors.delete(item.value)
+      continue
+    }
+    if (item.type === 'text') {
+      out.push(item.text)
+      continue
+    }
+    const { value, depth, inArray } = item
+    if (value === null || typeof value !== 'object') {
+      const scalar = JSON.stringify(value)
+      if (scalar === undefined) {
+        // 旧实现：数组 join 把 undefined 当空串，对象拼接得到字符串 "undefined"。
+        if (!inArray) out.push('undefined')
+      } else {
+        out.push(scalar)
+      }
+      continue
+    }
+    if (ancestors.has(value)) {
+      throw new OpsError('request body contains a circular reference', 400)
+    }
+    if (depth >= MAX_JSON_DEPTH) {
+      throw new OpsError(`request body is nested too deeply (max depth ${MAX_JSON_DEPTH})`, 400)
+    }
+    ancestors.add(value)
+    stack.push({ type: 'exit', value })
+    if (Array.isArray(value)) {
+      out.push('[')
+      stack.push({ type: 'text', text: ']' })
+      for (let i = value.length - 1; i >= 0; i -= 1) {
+        stack.push({ type: 'value', value: value[i], depth: depth + 1, inArray: true })
+        if (i > 0) stack.push({ type: 'text', text: ',' })
+      }
+      continue
+    }
+    out.push('{')
+    stack.push({ type: 'text', text: '}' })
+    const keys = Object.keys(value).sort()
+    for (let i = keys.length - 1; i >= 0; i -= 1) {
+      const key = keys[i]
+      const child = key === 'sessionId' ? canonicalScalar(value[key]) : value[key]
+      stack.push({ type: 'value', value: child, depth: depth + 1, inArray: false })
+      stack.push({ type: 'text', text: JSON.stringify(key) + ':' })
+      if (i > 0) stack.push({ type: 'text', text: ',' })
+    }
+  }
+}
+
+/**
+ * 请求作用域指纹：路由 + 逐层归一化的 sessionId + 其余参数（去掉顶层 opId）。
+ *
+ * 幂等重试必须携带**同一动作的同一组参数**；跨端点/跨会话/改 seq 复用同一
+ * opId 是另一件事，必须拒绝而不是返回首次结果（假成功）或再执行一次。
+ * 批量请求的 `items[].sessionId` 与顶层 `sessionId` 一样存在两种拼写，必须
+ * 归一到同一指纹（否则同一次重试仅改拼写会被误判成改参数 409）；其它字段
+ * 仍严格比较，数组保序。
+ *
+ * 迭代规范化 + 显式深度上限（`MAX_JSON_DEPTH=64`，与 HTTP body 解析同源）：
+ * agent tool 或其它入口直接传入超深/循环对象时抛受控 400，而不是 `RangeError`
+ * 落 500。固定长度 SHA-256 摘要避免把规范串长期留在 LRU。
+ * @param {string} route 路由路径（动作身份）
+ * @param {object} body 已解析请求体
+ * @returns {string} 稳定的请求指纹
+ */
+export function opIdFingerprint(route, body) {
+  const canonicalScalar = value => (typeof value === 'string' ? bareStageId(value).toLowerCase() : value)
+  const entries = []
+  if (body && typeof body === 'object' && !Array.isArray(body)) {
+    for (const key of Object.keys(body).sort()) {
+      if (key === 'opId') continue
+      const piece = [JSON.stringify(key) + ':']
+      const child = key === 'sessionId' ? canonicalScalar(body[key]) : body[key]
+      canonicalOpIdValue(child, 1, piece)
+      entries.push(piece.join(''))
+    }
+  }
+  const raw = String(route) + '|{' + entries.join(',') + '}'
+  return createHash('sha256').update(raw).digest('hex')
+}
+
+async function readJsonBody(req, options = {}) {
+  const maxBytes = Number.isSafeInteger(options.maxBytes) && options.maxBytes > 0 ? options.maxBytes : MAX_BODY_BYTES
+  const timeoutMs = Number.isSafeInteger(options.timeoutMs) && options.timeoutMs >= 0 ? options.timeoutMs : __bodyReadTimeoutMs
+  const drainLimit = Number.isSafeInteger(options.drainLimit) && options.drainLimit >= 0 ? options.drainLimit : BODY_DRAIN_LIMIT_BYTES
+  const bodyTooLarge = close => {
+    const suffix = close ? '' : '; send only the sessionId/seq/discard fields'
+    const error = bodyError(
+      `request body too large (max ${maxBytes} bytes)${suffix}`,
+      413,
+      close,
+    )
+    return error
+  }
+  const declared = declaredContentLength(req)
+  if (declared !== undefined && declared > maxBytes) throw bodyTooLarge(true)
+  const iterator = req && typeof req[Symbol.asyncIterator] === 'function' ? req[Symbol.asyncIterator]() : null
   const chunks = []
   let total = 0
-  for await (const c of req) {
-    total += c.length
-    // 0.57.0：文案必须给出上限（只说 "too large" 用户不知道能传多大、也不知道能改哪里）。
-    if (total > MAX_BODY_BYTES) {
-      throw new OpsError(`request body too large (max ${MAX_BODY_BYTES} bytes); send only the sessionId/seq/discard fields`, 413)
+  let overflow = 0
+  let tooLarge = false
+  const deadline = timeoutMs > 0 ? Date.now() + timeoutMs : Infinity
+  while (iterator) {
+    let step
+    if (timeoutMs > 0) {
+      const remaining = deadline - Date.now()
+      if (remaining <= 0) throw bodyError('request body read timed out', 408, true)
+      const next = iterator.next()
+      next.catch(() => {})
+      let timer
+      const timeout = new Promise((_, reject) => {
+        timer = setTimeout(() => reject(bodyError('request body read timed out', 408, true)), remaining)
+        if (timer && typeof timer.unref === 'function') timer.unref()
+      })
+      try {
+        step = await Promise.race([next, timeout])
+      } finally {
+        clearTimeout(timer)
+      }
+    } else {
+      step = await iterator.next()
     }
-    chunks.push(c)
+    if (!step || step.done) break
+    const chunk = Buffer.isBuffer(step.value) ? step.value : Buffer.from(String(step.value))
+    total += chunk.length
+    if (total > maxBytes) {
+      if (!tooLarge) {
+        tooLarge = true
+        chunks.length = 0
+      }
+      overflow += chunk.length
+      if (overflow > drainLimit) throw bodyTooLarge(true)
+      continue
+    }
+    chunks.push(chunk)
   }
+  // 在读取循环内 throw 会让 for-await 调用迭代器 return 并销毁请求流；真实 HTTP
+  // 客户端只会看到 ECONNRESET 而不是 413。先排空（不缓存）再把错误抛给路由层。
+  if (tooLarge) throw bodyTooLarge(false)
   if (chunks.length === 0) return {}
+  let parsed
   try {
-    return JSON.parse(Buffer.concat(chunks).toString('utf8'))
+    parsed = JSON.parse(Buffer.concat(chunks).toString('utf8'))
   } catch {
     return null
   }
+  if (parsed !== null && typeof parsed === 'object' && jsonDepthExceeds(parsed, MAX_JSON_DEPTH)) return null
+  return parsed
 }
 
 /**
@@ -300,7 +555,7 @@ async function fence(targetCtx, req, res) {
         // **分发前**验过（伪造/缺失在那一层就被挡掉，见 auth.js 上方注释），所以这里
         // 放行，避免「桌面端整站 401 → 撤销永远定位不到 seq」。
         if (status === 401 && isDesktopShellRequest(req)) return true
-        sendJson(res, status, { ok: false, error: status === 401 ? 'unauthorized' : 'untrusted request origin (host connection rejected)' })
+        sendJson(res, status, { ok: false, error: status === 401 ? 'unauthorized' : 'untrusted request origin (host connection rejected)' }, earlyRejectHeaders(req))
         return false
       }
       return true
@@ -317,7 +572,7 @@ async function fence(targetCtx, req, res) {
       const status = typeof rejection === 'number' ? rejection : 403
       // 0.77.5 · 老宿主的同一处理：桌面壳凭证由宿主裁决，见上面 admit 分支的注释。
       if (status === 401 && isDesktopShellRequest(req)) return true
-      sendJson(res, status, { ok: false, error: status === 401 ? 'unauthorized' : 'untrusted request origin (host connection rejected)' })
+      sendJson(res, status, { ok: false, error: status === 401 ? 'unauthorized' : 'untrusted request origin (host connection rejected)' }, earlyRejectHeaders(req))
       return false
     }
     return true
@@ -334,7 +589,7 @@ async function fence(targetCtx, req, res) {
   // cookie，取数不受影响。无 credentials 服务 = 老宿主旧围栏；有服务但
   // 记录不可读 = 401 fail-closed（webAuthGate 内部告警一次）。
   if (!(await webAuthGate(targetCtx, req))) {
-    sendJson(res, 401, { ok: false, error: 'unauthorized (browser auth cookie required; reopen the URL printed by dsh web)' })
+    sendJson(res, 401, { ok: false, error: 'unauthorized (browser auth cookie required; reopen the URL printed by dsh web)' }, earlyRejectHeaders(req))
     return false
   }
   return true
@@ -363,7 +618,7 @@ function noteAdmitFallback(err) {
 async function writeFence(targetCtx, req, res) {
   if (!(await fence(targetCtx, req, res))) return false
   if (!isJsonContentType(req)) {
-    sendJson(res, 415, { ok: false, error: 'content-type must be application/json' })
+    sendJson(res, 415, { ok: false, error: 'content-type must be application/json' }, earlyRejectHeaders(req))
     return false
   }
   return true
@@ -374,7 +629,12 @@ async function readFencedBody(req, res) {
   try {
     return await readJsonBody(req)
   } catch (err) {
-    sendJson(res, err instanceof OpsError ? err.status : 400, { ok: false, error: String(err && err.message ? err.message : err) })
+    sendJson(
+      res,
+      err instanceof OpsError ? err.status : 400,
+      { ok: false, error: String(err && err.message ? err.message : err) },
+      err && err.closeConnection === true ? { connection: 'close' } : undefined,
+    )
     return undefined
   }
 }
@@ -439,6 +699,21 @@ function stageSessionIdOfAgent(agent) {
 }
 
 /**
+ * stage 代际键：会话内区分「是不是同一份待提交动作」。
+ *
+ * 0.80.22：除 createdAt/seq/kind 外必须包含 upToSeq 与 opId —— restore 按轮恢复
+ * （同一 marker、不同 upToSeq）或同一动作换 opId 在**同一毫秒**内登记时，旧键会把
+ * 两份不同 stage 当成同一代：B 提交拿到 A 在途结果，A 完成后还连坐删掉 B。
+ * @param {object} stage readStage/writeStage 返回的 stage
+ * @returns {string} 稳定代际键
+ */
+function stageGenerationOf(stage) {
+  const upToSeq = stage && stage.upToSeq !== undefined && stage.upToSeq !== null ? stage.upToSeq : 'null'
+  const opId = stage && typeof stage.opId === 'string' ? stage.opId : ''
+  return `${stage.createdAt}|${stage.seq}|${stage.kind}|${upToSeq}|${opId}`
+}
+
+/**
  * 提交一个会话的 stage：读 stage → 走既有写路径（revert/delete=opsCommit、
  * restore=opsRestore）→ 成功后删除 stage。
  *
@@ -453,10 +728,10 @@ async function commitStage(ctx, sessionId, opts = {}) {
   const key = bareStageId(sessionId)
   const stage = readStage(sessionId)
   if (!stage) throw new OpsError('no staged action for this session', 404)
-  // 0.66.4（F4）：单飞**按代际**（会话 + stage 的 createdAt/seq/kind）。
+  // 0.66.4（F4）：单飞**按代际**（会话 + stage 的 createdAt/seq/kind/upToSeq/opId）。
   // 旧实现只按会话单飞：A 在途时用户登记了 B，B 的提交请求会拿到 A 的结果（谎报成功），
   // A 成功后又会把 B 的文件删掉。按代际后，B 必须自己再提交一次；A 也只删自己那份。
-  const generation = `${stage.createdAt}|${stage.seq}|${stage.kind}`
+  const generation = stageGenerationOf(stage)
   const inflightKey = `${key}#${generation}`
   const inflight = stageCommits.get(inflightKey)
   if (inflight) return inflight
@@ -480,15 +755,21 @@ async function commitStage(ctx, sessionId, opts = {}) {
         (error && error.status === 404)
       if (unreachable) {
         console.warn('[message-ops] staged action is no longer executable; dropping it:', message)
-        try {
-          clearStage(sessionId)
-        } catch {
-          /* 清不掉就交给下次启动清扫 */
-        }
-        const timer = stageTimers.get(key)
-        if (timer) {
-          clearTimeout(timer)
-          stageTimers.delete(key)
+        // 同成功路径：只清理本次提交的那一代。A 在途期间用户登记了 B 时，
+        // 磁盘上的文件与定时器都属于 B —— 不能把 B 连坐删掉/取消。
+        const current = readStage(sessionId)
+        if (current && stageGenerationOf(current) === generation) {
+          try {
+            clearStage(sessionId)
+          } catch {
+            /* 清不掉就交给下次启动清扫 */
+          }
+          if (autoCommitFailedGeneration.get(key) === generation) autoCommitFailedGeneration.delete(key)
+          const timer = stageTimers.get(key)
+          if (timer) {
+            clearTimeout(timer)
+            stageTimers.delete(key)
+          }
         }
         return { ok: true, dropped: true, reason: message }
       }
@@ -496,8 +777,9 @@ async function commitStage(ctx, sessionId, opts = {}) {
     }
     // 只清掉**本次提交的那一份**：期间可能已经有新的 stage（B），不能连坐删除。
     const current = readStage(sessionId)
-    if (current && current.createdAt === stage.createdAt && current.seq === stage.seq && current.kind === stage.kind) {
+    if (current && stageGenerationOf(current) === generation) {
       clearStage(sessionId)
+      autoCommitFailedGeneration.delete(key)
       const timer = stageTimers.get(key)
       if (timer) {
         clearTimeout(timer)
@@ -530,6 +812,7 @@ function stageCommitInFlight(sessionId) {
  */
 function scheduleStageCommit(ctx, stage, delayMs) {
   const key = bareStageId(stage.sessionId)
+  const generation = stageGenerationOf(stage)
   const existing = stageTimers.get(key)
   if (existing) clearTimeout(existing)
   stageTimers.delete(key)
@@ -537,7 +820,10 @@ function scheduleStageCommit(ctx, stage, delayMs) {
   const delay = Number.isSafeInteger(delayMs) && delayMs >= 0 ? delayMs : Math.max(0, stage.createdAt + __stageCommitDelayMs - Date.now())
   const timer = setTimeout(() => {
     stageTimers.delete(key)
-    commitStage(ctx, stage.sessionId, { reason: 'auto' }).catch(error => {
+    const run = commitStage(ctx, stage.sessionId, { reason: 'auto' })
+    run.then(() => {
+      if (autoCommitFailedGeneration.get(key) === generation) autoCommitFailedGeneration.delete(key)
+    }).catch(error => {
       // 404 = 用户在定时器到点前已经撤销/提交了，属正常竞态，不打警告。
       if (error && error.status === 404) return
       const message = String((error && error.message) || error)
@@ -549,6 +835,13 @@ function scheduleStageCommit(ctx, stage, delayMs) {
       try {
         const current = readStage(stage.sessionId, { allowExpired: true })
         if (current) {
+          // 0.80.12：只统计「本次失败对应的那一代 stage」。旧 timer 失败晚到不得
+          // 累加/清除后来新登记的 stage；同代因重复预约产生的多个失败回调也只计一次
+          // （commitStage 单飞会共享同一个 rejection）。
+          const currentGeneration = stageGenerationOf(current)
+          if (currentGeneration !== generation) return
+          if (autoCommitFailedGeneration.get(key) === generation) return
+          autoCommitFailedGeneration.set(key, generation)
           const attempts = (Number.isSafeInteger(current.autoAttempts) ? current.autoAttempts : 0) + 1
           if (attempts >= 3) {
             console.warn(
@@ -559,6 +852,7 @@ function scheduleStageCommit(ctx, stage, delayMs) {
                 ')',
             )
             clearStage(stage.sessionId)
+            autoCommitFailedGeneration.delete(key)
             return
           }
           writeStage({ ...current, autoAttempts: attempts })
@@ -594,12 +888,19 @@ function dropUnreadableStages() {
   const out = { dropped: 0, adopted: 0 }
   const now = Date.now()
   for (const file of listStageFiles()) {
-    let raw = null
-    try {
-      raw = readFileSync(file.path, 'utf8')
-    } catch {
+    if (file.size > MAX_STAGE_FILE_BYTES) {
+      if (now - file.mtimeMs > 60 * 1000) {
+        try {
+          rmSync(file.path, { force: true })
+          out.dropped += 1
+        } catch {
+          /* 下次启动再试 */
+        }
+      }
       continue
     }
+    const raw = readBoundedStageForSweep(file.path)
+    if (raw === null) continue
     let parsed = null
     try {
       parsed = JSON.parse(raw)
@@ -620,7 +921,7 @@ function dropUnreadableStages() {
       // 文件名 = `<bare-session-id>.json`：能回填就回填，让这次重启把它正常提交/丢弃
       try {
         parsed.sessionId = file.bare
-        writeFileSync(file.path, JSON.stringify(parsed), { mode: 0o600 })
+        writeStageForSweep(file.path, JSON.stringify(parsed))
         // 文件名必须是 `<bareStageId>.json` —— 若磁盘上是 `session-<uuid>.json`
         // 这类非规范名，`stagePath()` 会算到另一个路径，回填了也读不到（仍是毒丸）。
         const canonical = bareStageId(parsed.sessionId)
@@ -647,6 +948,60 @@ function dropUnreadableStages() {
   return out
 }
 
+/**
+ * 启动清扫用的有界只读打开：O_NOFOLLOW 拒绝 symlink、O_NONBLOCK 拒绝 FIFO 阻塞、
+ * fstat 确认普通文件，读取不超过 stage 大小上限。
+ * @param {string} filePath stage 文件路径
+ * @returns {string|null} 内容；非普通文件/超限/打开失败返回 null
+ */
+function readBoundedStageForSweep(filePath) {
+  const flags = fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW || 0) | (fsConstants.O_NONBLOCK || 0)
+  let fd
+  try {
+    fd = openSync(filePath, flags)
+    const info = fstatSync(fd)
+    if (!info.isFile() || info.size > MAX_STAGE_FILE_BYTES) return null
+    const chunks = []
+    let total = 0
+    const buffer = Buffer.allocUnsafe(8192)
+    for (;;) {
+      const n = readSync(fd, buffer, 0, buffer.length, null)
+      if (n === 0) break
+      total += n
+      if (total > MAX_STAGE_FILE_BYTES) return null
+      chunks.push(Buffer.from(buffer.subarray(0, n)))
+    }
+    return Buffer.concat(chunks, total).toString('utf8')
+  } catch {
+    return null
+  } finally {
+    if (fd !== undefined) {
+      try { closeSync(fd) } catch { /* best effort */ }
+    }
+  }
+}
+
+/**
+ * 启动清扫回填 stage 字段：O_NOFOLLOW 打开现有普通文件并写入，避免检查后被换成
+ * symlink 时写穿目标文件。
+ * @param {string} filePath stage 文件路径
+ * @param {string} text 写回内容
+ * @returns {void}
+ */
+function writeStageForSweep(filePath, text) {
+  const flags = fsConstants.O_WRONLY | fsConstants.O_TRUNC | (fsConstants.O_NOFOLLOW || 0) | (fsConstants.O_NONBLOCK || 0)
+  let fd
+  try {
+    fd = openSync(filePath, flags)
+    if (!fstatSync(fd).isFile()) throw new Error('stage entry is not a regular file')
+    writeFileSync(fd, text)
+  } finally {
+    if (fd !== undefined) {
+      try { closeSync(fd) } catch { /* best effort */ }
+    }
+  }
+}
+
 function sweepStagesOnStart(ctx) {
   // 0.68.4（冷启动审计 D2/D3/D4）：先按**磁盘文件名**收敛「看不见的垃圾」。
   // `listStages()` 只返回「能解析且 sessionId 合法」的条目，于是：
@@ -663,6 +1018,7 @@ function sweepStagesOnStart(ctx) {
     if (Date.now() > stage.expiresAt) {
       try {
         clearStage(stage.sessionId)
+        autoCommitFailedGeneration.delete(bareStageId(stage.sessionId))
         console.warn('[message-ops] dropped an expired staged action (older than 24h):', bareStageId(stage.sessionId))
       } catch (error) {
         console.warn('[message-ops] failed to drop expired staged action:', String((error && error.message) || error))
@@ -687,7 +1043,11 @@ function sendFailure(res, err) {
   const pub = publicErrorOf(err, errorStatusOf(err))
   if (err && err.code === 'LOCK_WAIT_ABORTED') return
   if (res && (res.writableEnded === true || res.destroyed === true)) return
-  sendJson(res, pub.status, { ok: false, error: pub.error }, retryAfterHeaders(err))
+  const headers = {
+    ...(retryAfterHeaders(err) || {}),
+    ...(err && err.closeConnection === true ? { connection: 'close' } : {}),
+  }
+  sendJson(res, pub.status, { ok: false, error: pub.error }, Object.keys(headers).length > 0 ? headers : undefined)
 }
 
 /**
@@ -1463,6 +1823,10 @@ function estimateDerivedBytes(derived, texts) {
   }
   const shadowed = derived && derived.shadowed
   if (shadowed && typeof shadowed.size === 'number') bytes += shadowed.size * 16
+  const editShadowed = derived && derived.editShadowed
+  if (editShadowed && typeof editShadowed.size === 'number') bytes += editShadowed.size * 16
+  const ownShadowed = derived && derived.ownShadowed
+  if (ownShadowed && typeof ownShadowed.size === 'number') bytes += ownShadowed.size * 16
   const turns = derived && derived.turnEndSeq
   if (turns && typeof turns === 'object') bytes += Object.keys(turns).length * 64
   return bytes
@@ -1693,11 +2057,11 @@ async function buildDerived(logPath) {
  * （实测 20–40s → 秒级）。
  * @param {object} header 会话头（live 可能缺字段，调用方补齐）
  * @param {Array} events 事件数组
- * @returns {{header:object, messages:Array, shadowed:Set<number>, turnEndSeq:number}} 派生结果
+ * @returns {{header:object, messages:Array, shadowed:Set<number>, ownShadowed:Set<number>, editShadowed:Set<number>, turnEndSeq:number}} 派生结果
  */
 function deriveFromEvents(header, events) {
   const messages = listMessages(events)
-  const shadowed = computeShadowed(events)
+  const { shadowed, ownShadowed, editShadowed } = computeShadowAttribution(events)
   // 0.8.0 按轮步进：为每个回撤/删除标记附恢复进度与"待恢复轮"。
   // 一次建 seq→text 索引，避免每标记全量扫文本（性能评审点）。
   // P3 惰性：无 marker 的会话（语料 388 份里 360+）整段跳过 —— 既不建
@@ -1887,7 +2251,7 @@ function deriveFromEvents(header, events) {
       sessionTitle = e.data.title.trim()
     }
   }
-  const derived = { header, messages, shadowed, turnEndSeq, sessionTitle }
+  const derived = { header, messages, shadowed, ownShadowed, editShadowed, turnEndSeq, sessionTitle }
   derivedTexts.set(derived, messageTexts)
   // 0.58.0（since 增量）：日志内最大事件 seq。**单独一趟**而不是塞进上面任一遍：
   // 那几遍都是「按类型/按行」的过滤循环，把水位折进去会让「漏一种事件类型」
@@ -2044,6 +2408,9 @@ function assertLogSizeWithinLimit(size) {
  * snippet）：遮蔽集按空集处理（窗口外的 replace 本来就看不到），恢复进度字段
  * 留给客户端按默认值处理。尾部窗口本来就不能当全量语料，宁可给出可读的行，
  * 也不能让用户连最近消息都看不到。
+ *
+ * P2-5（0.80.2）：fallback 派生带 `degraded: true`。它没有文本索引（/search 只能搜
+ * 160 字 snippet）且遮蔽集按空集处理，/search 必须据此标 partial 而不能伪装成全量搜索。
  * @param {object} header 会话头
  * @param {Array} events 尾窗事件
  * @returns {object} 与 deriveFromEvents 同形的派生结果（shadowed 为空集）
@@ -2060,7 +2427,16 @@ function deriveTailFallback(header, events) {
   const turnEndSeq = {}
   for (const [turn, seq] of bounds.ends) turnEndSeq[turn] = seq
   for (const [turn, seq] of bounds.starts) if (!(turn in turnEndSeq)) turnEndSeq[turn] = seq
-  return { header, messages, shadowed: new Set(), turnEndSeq, sessionTitle: null }
+  return {
+    header,
+    messages,
+    shadowed: new Set(),
+    ownShadowed: new Set(),
+    editShadowed: new Set(),
+    turnEndSeq,
+    sessionTitle: null,
+    degraded: true,
+  }
 }
 
 /** 极端兜底：逐事件手抠最小消息行（listMessages 本身不可用时的最后一条路）。 */
@@ -2087,7 +2463,7 @@ function rawTailRows(events) {
     } catch {
       /* 坏事件：宁可空摘要也不让整条降级路径抛 */
     }
-    rows.push({ seq: e.seq, type: e.type, role, snippet, marker: false })
+    rows.push({ seq: e.seq, type: e.type, role, snippet, time: e.time ?? null, marker: false })
   }
   return rows
 }
@@ -2230,6 +2606,8 @@ async function opsList(targetCtx, sessionId, opts = {}) {
   // /search、/text、agent 工具 list 不传 → 仍走 loadDerived 的 413。
   const { derived, live, derivedFrom, tail } = await derivedAndLive(targetCtx, sessionId, logPath, opts)
   const { header, messages: baseMessages, shadowed, turnEndSeq } = derived
+  const ownShadowed = derived.ownShadowed instanceof Set ? derived.ownShadowed : new Set()
+  const editShadowed = derived.editShadowed instanceof Set ? derived.editShadowed : new Set()
   // 每请求**浅拷贝**一份再挂 per-request 字段：缓存对象永不被改写，
   // 并发请求之间零串扰（浅拷 3633 个小对象实测 0.56ms / 请求）。
   //
@@ -2248,6 +2626,8 @@ async function opsList(targetCtx, sessionId, opts = {}) {
   const visibleNodes = live && live.surface && Array.isArray(live.surface.nodes) ? new Set(live.surface.nodes) : null
   let visibleCount = 0
   let shadowedCount = 0
+  let editShadowedCount = 0
+  let hostShadowedCount = 0
   let markerCount = 0
   for (const m of messages) {
     m.visible = visibleNodes ? visibleNodes.has(m.seq) : !shadowed.has(m.seq)
@@ -2262,8 +2642,14 @@ async function opsList(targetCtx, sessionId, opts = {}) {
     // 且**与会话是否活跃无关**，恒由 computeShadowed(events) 算出。
     // transcript 藏行必须用它；visible 只留给「可回滚目标」（lastRevertable）。
     m.shadowed = shadowed.has(m.seq)
+    m.editShadowed = editShadowed.has(m.seq)
+    // 0.80.1：edit 优先且与 own 互斥；未归 edit/own 的其余 replace 遮蔽即宿主压缩/重写。
+    m.ownShadowed = !m.editShadowed && ownShadowed.has(m.seq)
     if (m.visible) visibleCount++
-    if (m.shadowed) shadowedCount++
+    // 0.80.1：shadowedCount 只计本插件回滚/删除（own）；edit 与宿主压缩各自单列。
+    if (m.ownShadowed) shadowedCount++
+    if (m.editShadowed) editShadowedCount++
+    if (m.shadowed && !m.editShadowed && !m.ownShadowed) hostShadowedCount++
     if (m.marker === true) markerCount++
   }
 
@@ -2278,7 +2664,9 @@ async function opsList(targetCtx, sessionId, opts = {}) {
   // `derived.partial`（>500 帧）只是「派生省了内存」，内容是完整的 —— 游标照发。
   const since = Number.isSafeInteger(opts && opts.since) ? opts.since : null
   const maxSeq = derivedMaxSeq.get(derived)
-  let cursor = !tail && Number.isSafeInteger(maxSeq) ? maxSeq : null
+  // 0.80.2（P2-8）：空事件日志的 maxSeq 是 -1；cursor=-1 会被客户端当作 since
+  // 回传，而 parseSinceParam 拒绝负数（400），游标永远不可用。空事件时回 null。
+  let cursor = !tail && Number.isSafeInteger(maxSeq) && maxSeq >= 0 ? maxSeq : null
   let incremental = false
   let digests = null
   if (cursor !== null) {
@@ -2309,6 +2697,8 @@ async function opsList(targetCtx, sessionId, opts = {}) {
         time: m.time,
         visible: m.visible,
         shadowed: m.shadowed,
+        editShadowed: m.editShadowed === true,
+        ownShadowed: m.ownShadowed === true,
         // 0.12.0：分叉要按**轮**切，不能按 seq-1 切（见 buildDerived 的注释）。
         // 客户端据此算 fork 边界 = turnStartSeq - 1。只带这一个字段：turn/step
         // 属于「重」字段，面板的虚拟行用不到（详见 compact 的取舍）。
@@ -2324,6 +2714,7 @@ async function opsList(targetCtx, sessionId, opts = {}) {
         // 宿主那行「+49 tools」在回滚后照样显示。
         id: m.id ?? null,
         marker: m.marker === true,
+        editMarker: m.editMarker === true,
         range: m.range ?? null,
         // 0.14.0：dock 的 activeMarkers 判据就是这两个字段 —— 不投影出去，
         // 客户端拿到 undefined 会把**已恢复完毕**的 marker 继续列在待恢复列表里。
@@ -2365,6 +2756,8 @@ async function opsList(targetCtx, sessionId, opts = {}) {
     total: messages.length,
     visibleCount,
     shadowedCount,
+    editShadowedCount,
+    hostShadowedCount,
     markerCount,
     turnEndSeq,
     // 0.58.0（since 增量）：`full:true` 表示 messages 是**全量**（客户端整表替换）；
@@ -2416,18 +2809,25 @@ function searchCorpusOf(derived) {
   if (cached) return cached
   const texts = derivedTexts.get(derived) || new Map()
   const { messages, shadowed } = derived
+  const ownShadowed = derived.ownShadowed instanceof Set ? derived.ownShadowed : new Set()
+  const editShadowed = derived.editShadowed instanceof Set ? derived.editShadowed : new Set()
   const corpus = []
   let lowerChars = 0
   for (const m of messages) {
     const text = texts.get(m.seq) || m.snippet || ''
     const lower = text.toLowerCase()
     lowerChars += lower.length
+    const edit = editShadowed.has(m.seq)
     corpus.push({
       seq: m.seq,
       type: m.type,
       role: m.role,
       marker: m.marker === true,
+      editMarker: m.editMarker === true,
+      time: m.time ?? null,
       shadowed: shadowed.has(m.seq),
+      editShadowed: edit,
+      ownShadowed: !edit && ownShadowed.has(m.seq),
       // 0.50.0：搜索结果的投影必须带副本标记，否则同一副本在列表里有「副本」徽标、
       // 在搜索结果里却和真人发言一样（面板/客户端无法区分）。
       replayed: m.replayed === true,
@@ -2469,6 +2869,20 @@ function originalOffsetOfLower(text, lower, offset) {
   return text.length
 }
 
+/** 把切点从合法代理对中间回退一码元（0.80.26）：start 落在低代理项前退到高代理项，end 切在高代理项后退到其前。 */
+function snapSurrogateStart(text, index) {
+  if (index <= 0 || index >= text.length) return index
+  const low = text.charCodeAt(index)
+  const high = text.charCodeAt(index - 1)
+  return low >= 0xdc00 && low <= 0xdfff && high >= 0xd800 && high <= 0xdbff ? index - 1 : index
+}
+function snapSurrogateEnd(text, index) {
+  if (index <= 0 || index >= text.length) return index
+  const high = text.charCodeAt(index - 1)
+  const low = text.charCodeAt(index)
+  return high >= 0xd800 && high <= 0xdbff && low >= 0xdc00 && low <= 0xdfff ? index - 1 : index
+}
+
 function searchSnippet(text, query, radius = 45) {
   const lower = text.toLowerCase()
   const lowerAt = lower.indexOf(query)
@@ -2476,8 +2890,12 @@ function searchSnippet(text, query, radius = 45) {
   const endAt = lowerAt < 0 ? -1 : originalOffsetOfLower(text, lower, lowerAt + query.length)
   const start = at < 0 ? 0 : Math.max(0, at - radius)
   const end = at < 0 ? Math.min(text.length, 160) : Math.min(text.length, Math.max(endAt, at + query.length) + radius)
-  const raw = text.slice(start, end).replace(/\s+/g, ' ').trim()
-  return (start > 0 ? '…' : '') + raw.slice(0, 158) + (end < text.length ? '…' : '')
+  // 0.80.26：窗口起止与 158 截断都不切坏合法代理对（否则片段以孤立低/高代理项开头/结尾）。
+  const rawStart = snapSurrogateStart(text, start)
+  const rawEnd = snapSurrogateEnd(text, end)
+  const raw = text.slice(rawStart, rawEnd).replace(/\s+/g, ' ').trim()
+  const cut = snapSurrogateEnd(raw, Math.min(raw.length, 158))
+  return (rawStart > 0 ? '…' : '') + raw.slice(0, cut) + (rawEnd < text.length ? '…' : '')
 }
 
 async function opsSearch(targetCtx, sessionId, query, opts = {}) {
@@ -2496,6 +2914,7 @@ async function opsSearch(targetCtx, sessionId, query, opts = {}) {
   // 与 /messages 不同：检索结果**只覆盖尾窗**，必须让调用方明确知道（否则会误判「没有」）。
   let derived
   let partialInfo = null
+  let tailMeta = null
   if (opts && opts.tailWindow === true) {
     const st = await statSessionLog(logPath)
     if (st.size > __maxLogBytes) {
@@ -2511,6 +2930,7 @@ async function opsSearch(targetCtx, sessionId, query, opts = {}) {
       } else {
         const built = await buildTailDerived(logPath, st, opts.tailWindowOptions)
         derived = built.derived
+        tailMeta = built.tail
         // 0.56.0：窗口恰好覆盖整份日志时**内容并没有缺**（真机实测 1.19MB 会话被标
         // partial 且 49 条消息全在窗口内，用户会以为被截断）。此时只保留
         // `derivedFrom:'disk-tail'`（仍是尾窗路径，写闸照旧），不标 partial。
@@ -2529,6 +2949,17 @@ async function opsSearch(targetCtx, sessionId, query, opts = {}) {
     // 与 /messages 共用同一条缓存：命中时为 0 读盘、语料重建 2.0ms。
     derived = (await derivedAndLive(targetCtx, sessionId, logPath)).derived
   }
+  // P2-5（0.80.2）：尾窗派生失败后的 fallback 只有 160 字 snippet、无遮蔽信息、
+  // 无全文索引 —— 必须明确标 partial/derive-degraded，不能让调用方把结果当全量检索。
+  if (derived && derived.degraded === true) {
+    partialInfo = {
+      partial: true,
+      partialReason: 'derive-degraded',
+      ...(tailMeta
+        ? { partialWindowBytes: tailMeta.windowBytes, partialFromSeq: tailMeta.fromSeq ?? null }
+        : {}),
+    }
+  }
   const corpus = searchCorpusOf(derived)
   const needle = q.toLowerCase()
   const results = []
@@ -2543,7 +2974,11 @@ async function opsSearch(targetCtx, sessionId, query, opts = {}) {
       type: row.type,
       role: row.role,
       marker: row.marker,
+      editMarker: row.editMarker === true,
+      time: row.time ?? null,
       shadowed: row.shadowed,
+      editShadowed: row.editShadowed === true,
+      ownShadowed: row.ownShadowed === true,
       replayed: row.replayed === true,
       replayedFrom: row.replayedFrom ?? null,
       snippet: searchSnippet(row.text, needle),
@@ -2633,8 +3068,20 @@ async function opsText(sessionId, seq, targetCtx, opts = {}) {
   )
   const { derived, tail } = state
   const texts = derivedTexts.get(derived)
+  const excludeShadowed = opts && opts.excludeShadowed === true
+  const isShadowedSeq = () =>
+    (derived.shadowed instanceof Set && derived.shadowed.has(seq)) ||
+    (derived.ownShadowed instanceof Set && derived.ownShadowed.has(seq)) ||
+    (derived.editShadowed instanceof Set && derived.editShadowed.has(seq))
+  const shadowedTextError = () =>
+    new OpsError(
+      `seq ${seq} is shadowed (reverted, deleted, or edited) and its text is not available here; ` +
+        'revert/delete/edit removed it from the model context',
+      409,
+    )
   if (tail) {
     if (texts && texts.has(seq)) {
+      if (excludeShadowed && isShadowedSeq()) throw shadowedTextError()
       if (opts.meta && typeof opts.meta === 'object') {
         opts.meta.partial = true
         opts.meta.partialFromSeq = tail.fromSeq ?? null
@@ -2645,7 +3092,10 @@ async function opsText(sessionId, seq, targetCtx, opts = {}) {
     const st = await statSessionLog(logPath)
     throw tailWindowTextError(st.size, seq, tail.fromSeq, !texts)
   }
-  if (texts && texts.has(seq)) return texts.get(seq)
+  if (texts && texts.has(seq)) {
+    if (excludeShadowed && isShadowedSeq()) throw shadowedTextError()
+    return texts.get(seq)
+  }
   // 冷分支：缓存里没有这条 seq。两种可能 ——
   //   a) 它压根不是消息事件（tool/result 之类）：旧实现也会找到 event 并返回
   //      messageTextFull 的结果（可能非空），所以这里同样按需读盘，**不改变** 404 语义；
@@ -2653,6 +3103,7 @@ async function opsText(sessionId, seq, targetCtx, opts = {}) {
   const { events } = await readSessionLog(logPath)
   const ev = events.find(e => e && e.seq === seq)
   if (!ev) throw new OpsError('seq not found', 404)
+  if (excludeShadowed && isShadowedSeq()) throw shadowedTextError()
   return messageTextFull(ev)
 }
 
@@ -2732,13 +3183,33 @@ async function runLiveScript(targetCtx, session, sessionId, win, script, diag) {
  * @param {Array} batch 本次写入的事件（diskAppend 的 batch）
  * @returns {void}
  */
-function adoptIncrementalCache(logPath, preEvents, batch, statBefore) {
+function adoptIncrementalCache(logPath, preEvents, batch, statBefore, verified) {
+  const entry = derivedCache.get(logPath)
   try {
-    const entry = derivedCache.get(logPath)
     // 铁律 1：只有缓存派生与「本次读盘前的文件状态」一致才允许增量；
     // 不一致（宿主在缓存之后又写过）就删条目，让下一次 GET 全量重建。
     if (!statBefore || !entry || entry.mtimeMs !== statBefore.mtimeMs || entry.size !== statBefore.size || !entry.value) {
       if (entry) derivedCache.delete(logPath)
+      return
+    }
+    // 0.80.2（P0-1）：缓存条目必须绑定到「文件最终内容恰好是旧派生 + 本批」的状态。
+    // 追加阶段宿主可能已经先追写了自己的事件：此时 verified.batchAtTail=false / stat
+    // 覆盖了更多字节，若仍按最终 stat 写入只含本批的派生，下一次 GET 会命中一份
+    // 永久漏掉宿主事件且 cursor 落后的快照。无法证明就删条目，让下一 GET 全量重建。
+    const batchList = Array.isArray(batch) ? batch : []
+    const batchMax = batchList.length > 0 && batchList[batchList.length - 1]
+      ? batchList[batchList.length - 1].seq
+      : null
+    if (
+      !verified ||
+      verified.batchAtTail !== true ||
+      !verified.stat ||
+      !Number.isSafeInteger(verified.tailMax) ||
+      verified.tailMax !== batchMax ||
+      !Number.isSafeInteger(verified.stat.size) ||
+      verified.stat.size <= statBefore.size
+    ) {
+      derivedCache.delete(logPath)
       return
     }
     const prev = entry.value
@@ -2761,19 +3232,20 @@ function adoptIncrementalCache(logPath, preEvents, batch, statBefore) {
       if (event && Number.isSafeInteger(event.seq) && event.seq > nextMaxSeq) nextMaxSeq = event.seq
     }
     derivedMaxSeq.set(next, nextMaxSeq)
-    statFile(logPath)
-      .then(st => {
-        // 0.49.0：增量结果也要登记字节估算并重新裁缓存 —— 写后条目与全量重建的
-        // 条目按同一口径参与预算，否则连续写会让缓存悄悄突破字节上限。
-        derivedBytes.set(next, estimateDerivedBytes(next, derivedTexts.get(next)))
-        derivedCache.delete(logPath)
-        derivedCache.set(logPath, { mtimeMs: st.mtimeMs, size: st.size, promise: Promise.resolve(next), value: next })
-        trimDerivedCache(logPath)
-      })
-      .catch(() => {
-        /* 拿不到新 stat 就不动缓存：下一次 GET 会因 mtime 不符而重建 */
-      })
+    // 0.49.0：增量结果也要登记字节估算并重新裁缓存 —— 写后条目与全量重建的
+    // 条目按同一口径参与预算，否则连续写会让缓存悄悄突破字节上限。
+    derivedBytes.set(next, estimateDerivedBytes(next, derivedTexts.get(next)))
+    derivedCache.delete(logPath)
+    derivedCache.set(logPath, {
+      mtimeMs: verified.stat.mtimeMs,
+      size: verified.stat.size,
+      promise: Promise.resolve(next),
+      value: next,
+    })
+    trimDerivedCache(logPath)
   } catch (error) {
+    // 无法证明等价（NotIncrementalError / 计算异常）→ 删除而不是写入。
+    derivedCache.delete(logPath)
     if (!(error instanceof NotIncrementalError)) {
       console.warn('[message-ops] incremental derived adoption failed:', error && error.message)
     }
@@ -2811,17 +3283,122 @@ function adoptIncrementalCache(logPath, preEvents, batch, statBefore) {
  * @param {string} logPath 会话日志绝对路径
  * @returns {Promise<number|null>} 尾部最大 seq，或 null
  */
-async function diskTailMaxSeq(logPath) {
+/**
+ * 读日志尾部（必要时回溯扩大窗口，支持 >64KB 的大尾帧），返回尾窗事件与最大 seq。
+ *
+ * 读不到完整尾帧、撕裂尾/坏行或文件不存在均抛 409（fail-closed）：调用方不能再把
+ * 「无法校验」当作「无需校验」放行。
+ * @param {string} logPath 会话日志绝对路径
+ * @returns {Promise<{events:Array, maxSeq:number}>} 尾窗事件（按文件顺序）与最大 seq（无事件为 -1）
+ */
+async function readDiskTailInfo(logPath) {
+  let size = 0
   try {
-    const tail = await readSessionTail(logPath, { minWindowBytes: 4096, maxWindowBytes: 65536, minMessages: 0 })
-    if (!tail || tail.unavailable) return null
-    let max = -1
-    for (const e of tail.events || []) {
-      if (e && Number.isSafeInteger(e.seq) && e.seq > max) max = e.seq
-    }
-    return max < 0 ? null : max
+    size = (await statFile(logPath)).size
+  } catch (error) {
+    throw new OpsError(
+      `cannot verify the tail of the session log (${error && error.code ? error.code : 'stat failed'}); ` +
+        'reopen the session or run scripts/repair-log.mjs, then retry',
+      409,
+    )
+  }
+  let tail
+  try {
+    // maxWindowBytes = 整个文件：尾帧超过 64KB 时逐次翻倍回溯，直到能容纳完整尾帧。
+    tail = await readSessionTail(logPath, {
+      minWindowBytes: Math.min(Math.max(4, size), 4096),
+      targetWindowBytes: Math.min(Math.max(4, size), 65536),
+      maxWindowBytes: Math.max(4, size),
+      minMessages: 0,
+    })
+  } catch (error) {
+    throw new OpsError(
+      `cannot verify the tail of the session log (${error && error.message ? String(error.message).slice(0, 120) : 'unreadable tail'}); ` +
+        'reopen the session or run scripts/repair-log.mjs, then retry',
+      409,
+    )
+  }
+  if (!tail || tail.unavailable) {
+    throw new OpsError(
+      'cannot verify the tail of the session log (no complete frame at the tail); ' +
+        'reopen the session or run scripts/repair-log.mjs, then retry',
+      409,
+    )
+  }
+  if (tail.tornTail === true || (Number.isSafeInteger(tail.tornRecords) && tail.tornRecords > 0)) {
+    throw new OpsError(
+      'cannot verify the tail of the session log (torn tail or torn record); open the session once in the host to repair it, then retry',
+      409,
+    )
+  }
+  const events = Array.isArray(tail.events) ? tail.events : []
+  let maxSeq = -1
+  for (const e of events) {
+    if (e && Number.isSafeInteger(e.seq) && e.seq > maxSeq) maxSeq = e.seq
+  }
+  return { events, maxSeq }
+}
+
+async function diskTailMaxSeq(logPath) {
+  const info = await readDiskTailInfo(logPath)
+  return info.maxSeq
+}
+
+/** 两个事件的 JSON 形态是否一致（用于确认尾窗里确实是本批写入的那几帧）。 */
+function sameEventJson(a, b) {
+  try {
+    return JSON.stringify(a) === JSON.stringify(b)
   } catch {
-    return null
+    return false
+  }
+}
+
+/**
+ * 校验一段事件窗口的完整性并定位本批写入。
+ *
+ * 判据（比旧实现 `tailMax >= batchMax` 严格）：
+ *   1. 窗口内所有事件 seq 必须严格 +1 递增（重复/缺口/乱序都判损坏 —— 覆盖
+ *      「并发写者追加相同 seq」的碰撞）；
+ *   2. 本批事件必须以逐字节相同的内容连续出现（尾帧确实完整写入）；
+ *   3. 本批之后若还有事件，其 seq 必须已由第 1 条保证连续递增（即 batchMax+1 起）；
+ *      此时 batchAtTail=false，派生缓存不得接管。
+ * @param {Array} events 尾窗（或全量）事件
+ * @param {Array} batch 本次写入批次
+ * @returns {{ok:true, tailMax:number, batchAtTail:boolean}|{ok:false, reason:string}}
+ */
+function verifyTailEvents(events, batch) {
+  if (!Array.isArray(events)) return { ok: false, reason: 'no events' }
+  let prev = null
+  for (let i = 0; i < events.length; i += 1) {
+    const e = events[i]
+    if (!e || !Number.isSafeInteger(e.seq) || e.seq < 0) return { ok: false, reason: 'invalid seq in tail' }
+    if (prev !== null && e.seq !== prev + 1) {
+      return { ok: false, reason: e.seq <= prev ? 'duplicate seq ' + e.seq : 'seq gap ' + prev + '->' + e.seq }
+    }
+    prev = e.seq
+  }
+  if (!Array.isArray(batch) || batch.length === 0) return { ok: false, reason: 'empty batch' }
+  let found = -1
+  for (let i = events.length - batch.length; i >= 0; i -= 1) {
+    if (!events[i] || events[i].seq !== batch[0].seq) continue
+    let same = true
+    for (let j = 0; j < batch.length; j += 1) {
+      const actual = events[i + j]
+      if (!actual || actual.seq !== batch[j].seq || !sameEventJson(actual, batch[j])) {
+        same = false
+        break
+      }
+    }
+    if (same) {
+      found = i
+      break
+    }
+  }
+  if (found === -1) return { ok: false, reason: 'batch not found in log tail' }
+  return {
+    ok: true,
+    tailMax: events.length > 0 ? events[events.length - 1].seq : -1,
+    batchAtTail: found + batch.length === events.length,
   }
 }
 
@@ -2853,22 +3430,32 @@ function noteDiskWritePhase(name) {
  * @returns {Promise<void>} 校验失败抛错
  */
 async function assertAppendIntact(logPath, statBefore, materialized) {
-  const after = await statFile(logPath).catch(() => null)
-  if (!statBefore || !after) return
-  const tailMax = await diskTailMaxSeq(logPath)
-  const batchMax = materialized && Array.isArray(materialized.batch) && materialized.batch.length > 0
-    ? materialized.batch[materialized.batch.length - 1].seq
-    : null
-  if (tailMax === null || batchMax === null || tailMax >= batchMax) return
-  // 尾部没有我们的最后一条 → 有并发写者覆盖了尾部；密度是唯一可靠判据。
-  const read = await readSessionLog(logPath, 'verify the append').catch(() => null)
-  const density = read ? checkEventSeqDensity(read.events) : null
-  if (density && density.ok) return
-  throw new OpsError(
-    'this write may have collided with another writer; the session log failed its seq check. ' +
-      'Run `node scripts/repair-log.mjs <log> --write` (with the host stopped) and retry.',
-    409,
-  )
+  const batch = materialized && Array.isArray(materialized.batch) ? materialized.batch : []
+  const collisionError = detail =>
+    new OpsError(
+      'this write may have collided with another writer; the session log failed its seq check' +
+        (detail ? ` (${detail})` : '') +
+        '. Run `node scripts/repair-log.mjs <log> --write` (with the host stopped) and retry.',
+      409,
+    )
+  if (batch.length === 0) throw collisionError('empty batch')
+  // stat 必须在读尾之前取：后续若宿主又追加，旧 stat 会让下一次 GET 自然 cache miss。
+  const stat = await statFile(logPath).catch(() => null)
+  if (!stat) throw collisionError('the session log disappeared after the append')
+  let info
+  try {
+    info = await readDiskTailInfo(logPath)
+  } catch (error) {
+    throw collisionError(error instanceof OpsError ? error.message : String((error && error.message) || error))
+  }
+  let verified = verifyTailEvents(info.events, batch)
+  if (!verified.ok && verified.reason === 'batch not found in log tail') {
+    // 宿主在本批之后又追加了大量事件 / 超大尾帧，尾窗窗口不含本批：全量读复核（罕见路径）。
+    const read = await readSessionLog(logPath, 'verify the append').catch(() => null)
+    if (read) verified = verifyTailEvents(read.events, batch)
+  }
+  if (!verified.ok) throw collisionError(verified.reason)
+  return { stat, tailMax: verified.tailMax, batchAtTail: verified.batchAtTail }
 }
 
 /**
@@ -2885,7 +3472,6 @@ async function assertAppendIntact(logPath, statBefore, materialized) {
  */
 async function assertDiskNotAhead(logPath, memoryEvents) {
   const diskMax = await diskTailMaxSeq(logPath)
-  if (diskMax === null) return
   const nextFromMemory = nextSeqFrom(memoryEvents)
   if (diskMax < nextFromMemory) return
   throw new OpsError(
@@ -2921,6 +3507,9 @@ async function runDiskWrite({ op, logPath, sessionId, diag, plannedOf, plannedOf
           // 0.66.0：每次重试都重新 stat（否则「重读重规划」永远比对的还是第一次的尺寸）。
           const statBefore = await statFile(logPath).catch(() => null)
           noteDiskWritePhase('stat')
+          // 0.80.8：大小闸必须先于索引增量解压/合并生效。文件在两次尝试之间
+          // 被宿主追加到超限时，不能借 readFromIndex 先做重活或绕过 413。
+          if (statBefore && statBefore.size > __maxLogBytes) throw tooLargeLogError(statBefore.size)
           const pendingMax = pendingLiveMaxSeq(logPath)
           // 增量日志索引：命中时用派生视图替代全量读盘（revert/delete 才有；
           // 未命中/失效/宿主还有未落盘 live 写 → 原全量路径，语义完全不变）。
@@ -2990,7 +3579,7 @@ async function runDiskWrite({ op, logPath, sessionId, diag, plannedOf, plannedOf
           }
           const sizeChanged = !!(statBefore && nowStat.size !== statBefore.size)
           const tailMax = await diskTailMaxSeq(logPath)
-          const tailMismatch = tailMax !== null && tailMax !== startSeq - 1
+          const tailMismatch = tailMax !== startSeq - 1
           if (sizeChanged || tailMismatch) {
             if (attempt >= DISK_WRITE_ATTEMPTS) {
               throw new OpsError(
@@ -3006,13 +3595,13 @@ async function runDiskWrite({ op, logPath, sessionId, diag, plannedOf, plannedOf
           noteDiskWritePhase('precheck')
           await diskAppend(logPath, materialized.batch)
           noteDiskWritePhase('append')
-          await assertAppendIntact(logPath, statBefore, materialized)
+          const verifiedAppend = await assertAppendIntact(logPath, statBefore, materialized)
           noteDiskWritePhase('verify')
           // D6：写后增量更新派生缓存（失败静默退回全量）。
           // 索引路径手里没有全量事件 → 传 undefined：派生增量状态若已由更早的全量写建立，
           // applyDerivedBatch 仍可接管；否则它抛 NotIncrementalError 被静默吞掉，
           // 下一次 GET 走全量重建（与「缓存未命中」同语义）。
-          adoptIncrementalCache(logPath, read.indexed === true ? undefined : read.events, materialized.batch, statBefore)
+          adoptIncrementalCache(logPath, read.indexed === true ? undefined : read.events, materialized.batch, statBefore, verifiedAppend)
           // 写路径增量索引：本次是**全量读**（索引未命中/刚失效/被规划兜底丢弃）才有事件流，
           // 用它在写成功后建立下一轮可命中的索引；索引路径不需要刷新（下一次读时增量合并）。
           if (typeof plannedOfIndex === 'function' && read.indexed !== true) {
@@ -3051,6 +3640,8 @@ const DEFAULT_MAX_LOG_BYTES = 64 * 1024 * 1024
 let __stageCommitDelayMs = DEFAULT_STAGE_COMMIT_DELAY_MS
 /** 会话 id → 自动提交定时器（同一会话重复 stage 时重置）。 */
 const stageTimers = new Map()
+/** 0.80.12：每个会话已计入 autoAttempts 的 stage 代际（防同一失败被多个 timer/回调重复计数）。 */
+const autoCommitFailedGeneration = new Map()
 /**
  * 启动清扫的进程级一次性标记（0.68.4，冷启动审计 D8）。
  *
@@ -3082,6 +3673,7 @@ let bootPurgeSweepScheduled = false
 function resetBootSweepLatchForTests() {
   bootSweepsScheduled = false
   bootPurgeSweepScheduled = false
+  autoCommitFailedGeneration.clear()
 }
 
 /** 0.68.2：写操作幂等表（进程内，LRU 512 / TTL 10min）。 */
@@ -3103,6 +3695,7 @@ let __maxLogBytes = DEFAULT_MAX_LOG_BYTES
 /** 测试钩子（非公开 API）：直接驱动 list / search / text 与文件派生缓存。 */
 export const _internals = {
   errorStatusOf,
+  opIdFingerprint,
   DEFAULT_MAX_LOG_BYTES,
   setMaxLogBytes: n => {
     __maxLogBytes = n
@@ -3135,6 +3728,10 @@ export const _internals = {
   listStages,
   setStageCommitDelayMsForTests: ms => {
     __stageCommitDelayMs = Number.isSafeInteger(ms) && ms >= 0 ? ms : DEFAULT_STAGE_COMMIT_DELAY_MS
+  },
+  // 请求体读取 deadline 的测试钩子（undefined/非法值恢复生产默认 30s）。
+  setBodyReadTimeoutMsForTests: ms => {
+    __bodyReadTimeoutMs = Number.isSafeInteger(ms) && ms >= 0 ? ms : BODY_READ_TIMEOUT_MS
   },
   notePendingLiveWriteForTests: (logPath, events) => notePendingLiveWrite(logPath, events),
   // 0.66.0（seq 单基准 2.0）：模拟「宿主在插件读盘之后追加了一批事件」。
@@ -3189,6 +3786,8 @@ export const _internals = {
   },
   TAIL_CACHE_MAX_BYTES,
   fence,
+  readJsonBody,
+  sendJson,
   diskAppend,
   loadDerived,
   derivedTexts,
@@ -3247,7 +3846,6 @@ async function commitUnderLock(targetCtx, mode, sessionId, seq, opts) {
   // 承载 notice，而不是拒绝。引擎 append-only 插不进已有 step，但合成一整个 turn 合法
   //（已对官方校验闸实测：append 型 / 单节点 replace / 多节点 replace 全 PASS，遮蔽受保护头正确拒绝）。
   // 带 reason:"message-ops"，UI 与审计可识别，不与真实模型轮次混淆。
-  const notice = mode === 'delete' ? `[消息删除] 已遮蔽 seq ${seq}` : null // revert 文案含 shadowed 数量，规划后拼
   // 审计 §1.6 + §2.2：live 面拿不到时会退回磁盘路径 —— 那是**正常**的 lazy-view 形态，
   // 但「为什么拿不到」以前被扔进没人读的全局变量。现在只在**真的失败**时把它
   // 拼进 OpsError（成功路径零字符串开销、也不改变任何控制流）。
@@ -3300,7 +3898,7 @@ async function commitUnderLock(targetCtx, mode, sessionId, seq, opts) {
       if (liveEvents) {
         const target = liveEvents.find(e => e && e.seq === seq)
         if (target && isMarkerEvent(target))
-          throw new OpsError(`seq ${seq} is a revert/delete marker and cannot be a ${mode} target (would create a self-eating marker)`, 409)
+          throw new OpsError(markerTargetRejection(seq, target, mode), 409)
       }
       const liveLog = sessionLogOf(session) || []
       const targetEvent = liveLog.find(e => e && e.seq === seq)
@@ -3317,7 +3915,7 @@ async function commitUnderLock(targetCtx, mode, sessionId, seq, opts) {
         throw new OpsError(`seq ${seq} is a tool result, not a message — refusing to ${mode} it`, 409)
       }
       const plan = mode === 'delete' ? planDelete(session.surface, seq) : planRevert(session.surface, seq)
-      const text = mode === 'delete' ? notice : `[消息回滚] 已回滚到 seq ${seq}（含）之后的 ${plan.shadowedSeqs.length} 个节点`
+      const text = commitNoticeText(mode, seq, plan)
       // 0.8.2：会话 store 命中时走引擎路径 —— 同样要先开合成 turn 窗口，
       // 否则 notice 落在已关闭的 turn/step 里，加载端拒绝整份历史。
       // 0.10.8 孤儿护栏：plan 校验（planRevert/planDelete 的 409 拒绝）本就在
@@ -3391,7 +3989,14 @@ async function commitUnderLock(targetCtx, mode, sessionId, seq, opts) {
     },
     // 0.69.0：同一份规划在**增量日志索引**上的实现（索引命中时替代全量读）。
     // 索引规划抛错时 runDiskWrite 会丢弃索引、全量重读后按本文件的 plannedOf 重新决定。
-    plannedOfIndex: index => planFromIndex(index, mode, seq),
+    plannedOfIndex: index => {
+      // 0.80.2（P2-9）：索引只记录类型/区间、不记录 marker 身份（edit vs own）。
+      // 目标是 replace 事件时强制回退到全量读，让 plannedOf 按真实事件给出准确身份文案。
+      if (index && index.replaces instanceof Map && index.replaces.has(seq)) {
+        throw new OpsError('indexed marker target requires identity check', 409)
+      }
+      return planFromIndex(index, mode, seq)
+    },
     scriptOf: ({ win: plannedWin, plan: plannedPlan }) => buildCommitScript({ mode, seq, win: plannedWin, plan: plannedPlan }),
     resultOf: ({ win: plannedWin, plan: plannedPlan }, { markerSeq }) => ({
       ok: true,
@@ -3677,9 +4282,18 @@ export function createMessageOpsTool({ defineTool, ops, ctx, authorizeTarget = a
       },
     },
     async execute(args, exec) {
-      const action = args.action
-      const sessionId = String(args.sessionId || '').trim()
+      let action
       try {
+        // 0.80.22：工具参数来自模型 JSON；null/数组/原始值不得在 try 之外解引用
+        // （旧实现 `args.action` 直接抛 TypeError，未经公共投影就冒到调用方）。
+        if (!args || typeof args !== 'object' || Array.isArray(args)) {
+          throw new OpsError('invalid arguments (JSON object expected)', 400)
+        }
+        action = args.action
+        if (typeof action !== 'string' || action.length === 0) {
+          throw new OpsError('invalid action (string expected)', 400)
+        }
+        const sessionId = typeof args.sessionId === 'string' ? args.sessionId.trim() : ''
         // 0.33.2（安全 P0）：模型工具必须与宿主自己的 session 工具**同口径**授权 ——
         // 调用者 cwd 必须等于目标会话 header.cwd（宿主 dsh-tool-session-query 的
         // authorizeTarget 就是这么做的）。旧实现 execute(args) 完全不看 exec，
@@ -3698,7 +4312,9 @@ export function createMessageOpsTool({ defineTool, ops, ctx, authorizeTarget = a
             result = await ops.search(ctx, sessionId, args.query, { limit: args.limit, tailWindow: true })
             break
           case 'text':
-            result = await ops.text(ctx, sessionId, args.seq, { tailWindow: true })
+            // 0.80.2（P1-2）：模型侧 text 不得返回被回滚/删除/编辑遮蔽的原文
+            // （HTTP /text 保持原行为，供面板引用隐藏行）。
+            result = await ops.text(ctx, sessionId, args.seq, { tailWindow: true, excludeShadowed: true })
             break
           case 'revert':
             result = await ops.revert(ctx, sessionId, args.seq)
@@ -3731,8 +4347,9 @@ export function createMessageOpsTool({ defineTool, ops, ctx, authorizeTarget = a
         // 统一走 errorStatusOf + publicErrorOf：500 只说 internal error（细节进日志），
         // 409 损坏日志给统一修复文案，其余保留可操作的领域文案。
         const status = errorStatusOf(e)
-        const pub = publicErrorOf(e, status, 'tool message_ops/' + action)
-        return `${action} failed (${status}): ${pub.error}`
+        const label = typeof action === 'string' && action !== '' ? action : 'message_ops'
+        const pub = publicErrorOf(e, status, 'tool message_ops/' + label)
+        return `${label} failed (${status}): ${pub.error}`
       }
     },
   })
@@ -3779,7 +4396,8 @@ async function authorizeToolTarget(exec, sessionId) {
   if (!isSessionId(sessionId)) throw new OpsError('invalid sessionId', 400)
   const { logPath } = pickSessionDir(sessionId)
   const header = readSessionHeader(logPath)
-  if (typeof header.cwd === 'string' && header.cwd !== caller) {
+  // 与宿主 headerAuthorized 同口径：目标 header 没有 cwd（非字符串）也不得放行。
+  if (typeof header.cwd !== 'string' || header.cwd !== caller) {
     throw new OpsError(
       'target session belongs to another workspace; only sessions whose cwd equals this agent\'s cwd can be read or changed here',
       403,
@@ -3809,10 +4427,20 @@ function renderResult(action, r) {
     }
     case 'search': {
       const head = [`matches: ${r.total}${r.total > (r.results ? r.results.length : 0) ? ' (truncated)' : ''}`]
-      if (r.partial === true && r.partialReason === 'log-too-large') {
-        head.push(
-          `READ-ONLY tail window (from seq ${r.partialFromSeq ?? '?'}): older matches outside the window are not searched.`,
-        )
+      if (r.partial === true) {
+        if (r.partialReason === 'log-too-large') {
+          head.push(
+            `READ-ONLY tail window (from seq ${r.partialFromSeq ?? '?'}): older matches outside the window are not searched.`,
+          )
+        } else if (r.partialReason === 'derive-degraded') {
+          // P2-5（0.80.4）：尾窗派生降级只有 160 字 snippet 语料且无遮蔽信息；模型
+          // 必须知道结果不完整，否则会把「没搜到」当成「不存在」。
+          head.push(
+            'PARTIAL results (derive-degraded): this session log could not be derived safely, so only the 160-character message snippets were searched and shadow state is unavailable; full text and older content may not be found.',
+          )
+        } else {
+          head.push('PARTIAL results: this search did not cover the full session.')
+        }
       }
       for (const hit of r.results || []) {
         head.push(`seq ${hit.seq} [${hit.shadowed === true ? 'shadowed' : 'visible'}] ${hit.role}: ${hit.snippet}`)
@@ -4010,14 +4638,27 @@ export function apply(ctx, config) {
   }
 
   function registerHttp(host, targetCtx) {
+    // 主插件全部路由统一包一层：无 body 方法带 body 的请求强制 Connection: close。
+    const registerRoute = spec =>
+      host.register({
+        ...spec,
+        handler:
+          spec && typeof spec.handler === 'function'
+            ? async (req, res) => {
+                guardBodylessRequest(req, res)
+                return spec.handler(req, res)
+              }
+            : spec && spec.handler,
+      })
+
     // --- GET /api/message-ops/messages：消息列表（只读） ---------------------
     targetCtx.effect(
       () =>
-        host.register({
+        registerRoute({
           kind: 'exact',
           path: '/api/message-ops/messages',
           handler: async (req, res) => {
-            if (req.method !== 'GET') return sendJson(res, 405, { ok: false, error: 'method not allowed' })
+            if (req.method !== 'GET') return sendJson(res, 405, { ok: false, error: 'method not allowed' }, earlyRejectHeaders(req))
             if (!(await fence(targetCtx, req, res))) return
             try {
               const url = new URL(req.url, 'http://localhost')
@@ -4069,11 +4710,11 @@ export function apply(ctx, config) {
     // --- GET /api/message-ops/search：会话内全文搜索（服务端，匹配 snippet 之外） --
     targetCtx.effect(
       () =>
-        host.register({
+        registerRoute({
           kind: 'exact',
           path: '/api/message-ops/search',
           handler: async (req, res) => {
-            if (req.method !== 'GET') return sendJson(res, 405, { ok: false, error: 'method not allowed' })
+            if (req.method !== 'GET') return sendJson(res, 405, { ok: false, error: 'method not allowed' }, earlyRejectHeaders(req))
             if (!(await fence(targetCtx, req, res))) return
             try {
               const url = new URL(req.url, 'http://localhost')
@@ -4106,11 +4747,11 @@ export function apply(ctx, config) {
     // 0.25.0：改走 opsText —— 复用 loadDerived 的派生缓存，不再每次全量重读日志。
     targetCtx.effect(
       () =>
-        host.register({
+        registerRoute({
           kind: 'exact',
           path: '/api/message-ops/text',
           handler: async (req, res) => {
-            if (req.method !== 'GET') return sendJson(res, 405, { ok: false, error: 'method not allowed' })
+            if (req.method !== 'GET') return sendJson(res, 405, { ok: false, error: 'method not allowed' }, earlyRejectHeaders(req))
             if (!(await fence(targetCtx, req, res))) return
             try {
               const url = new URL(req.url, 'http://localhost')
@@ -4141,7 +4782,7 @@ export function apply(ctx, config) {
 
     // --- POST revert / delete：live-session surface replace ------------------
     const commitHandler = mode => async (req, res) => {
-      if (req.method !== 'POST') return sendJson(res, 405, { ok: false, error: 'method not allowed' })
+      if (req.method !== 'POST') return sendJson(res, 405, { ok: false, error: 'method not allowed' }, earlyRejectHeaders(req))
       if (!(await writeFence(targetCtx, req, res))) return
       const body = await readFencedBody(req, res)
       if (body === undefined) return
@@ -4149,7 +4790,11 @@ export function apply(ctx, config) {
       // 0.58.0（并发面）：请求方断开 → 排队中的等待者立刻退出（已开始写不放弃）。
       const disconnect = disconnectSignalOf(req, res)
       try {
-        const out = await withOpId(body, () => opsCommit(targetCtx, mode, body.sessionId, body.seq, { signal: disconnect.signal }))
+        const out = await withOpId(
+          body,
+          () => opsCommit(targetCtx, mode, body.sessionId, body.seq, { signal: disconnect.signal }),
+          '/api/message-ops/' + mode,
+        )
         return sendJson(res, 200, out)
       } catch (err) {
         return sendFailure(res, err)
@@ -4160,7 +4805,7 @@ export function apply(ctx, config) {
 
     targetCtx.effect(
       () =>
-        host.register({
+        registerRoute({
           kind: 'exact',
           path: '/api/message-ops/revert',
           handler: commitHandler('revert'),
@@ -4170,7 +4815,7 @@ export function apply(ctx, config) {
 
     targetCtx.effect(
       () =>
-        host.register({
+        registerRoute({
           kind: 'exact',
           path: '/api/message-ops/delete',
           handler: commitHandler('delete'),
@@ -4178,14 +4823,24 @@ export function apply(ctx, config) {
       'dsh-message-ops: delete route',
     )
 
+    targetCtx.effect(
+      () =>
+        registerRoute({
+          kind: 'exact',
+          path: '/api/message-ops/edit',
+          handler: commitHandler('edit'),
+        }),
+      'dsh-message-ops: edit route',
+    )
+
     // --- POST restore：回滚恢复（重放语义，见 ops-core.js 注释） --------------
     targetCtx.effect(
       () =>
-        host.register({
+        registerRoute({
           kind: 'exact',
           path: '/api/message-ops/restore',
           handler: async (req, res) => {
-            if (req.method !== 'POST') return sendJson(res, 405, { ok: false, error: 'method not allowed' })
+            if (req.method !== 'POST') return sendJson(res, 405, { ok: false, error: 'method not allowed' }, earlyRejectHeaders(req))
             if (!(await writeFence(targetCtx, req, res))) return
             const body = await readFencedBody(req, res)
             if (body === undefined) return
@@ -4213,15 +4868,18 @@ export function apply(ctx, config) {
               // 0.58.0（并发面）：同 revert/delete —— 断连即退出排队。
               const disconnect = disconnectSignalOf(req, res)
               try {
-                const out = await withOpId(body, () =>
-                  opsRestore(
-                    targetCtx,
-                    body.sessionId,
-                    body.seq,
-                    body.upToSeq === undefined || body.upToSeq === null ? undefined : body.upToSeq,
-                    body.discard === true,
-                    { signal: disconnect.signal },
-                  ),
+                const out = await withOpId(
+                  body,
+                  () =>
+                    opsRestore(
+                      targetCtx,
+                      body.sessionId,
+                      body.seq,
+                      body.upToSeq === undefined || body.upToSeq === null ? undefined : body.upToSeq,
+                      body.discard === true,
+                      { signal: disconnect.signal },
+                    ),
+                  '/api/message-ops/restore',
                 )
                 return sendJson(res, 200, out)
               } finally {
@@ -4251,12 +4909,12 @@ export function apply(ctx, config) {
 
     targetCtx.effect(
       () =>
-        host.register({
+        registerRoute({
           kind: 'exact',
           path: '/api/message-ops/stage',
           handler: async (req, res) => {
             if (req.method !== 'POST') {
-              return sendJson(res, 405, { ok: false, error: 'method not allowed' })
+              return sendJson(res, 405, { ok: false, error: 'method not allowed' }, earlyRejectHeaders(req))
             }
             {
               const body = await stageBody(req, res)
@@ -4295,11 +4953,11 @@ export function apply(ctx, config) {
 
     targetCtx.effect(
       () =>
-        host.register({
+        registerRoute({
           kind: 'exact',
           path: '/api/message-ops/stage/state',
           handler: async (req, res) => {
-            if (req.method !== 'GET') return sendJson(res, 405, { ok: false, error: 'method not allowed' })
+            if (req.method !== 'GET') return sendJson(res, 405, { ok: false, error: 'method not allowed' }, earlyRejectHeaders(req))
             if (!(await fence(targetCtx, req, res))) return
             try {
               const url = new URL(req.url, 'http://localhost')
@@ -4316,11 +4974,11 @@ export function apply(ctx, config) {
 
     targetCtx.effect(
       () =>
-        host.register({
+        registerRoute({
           kind: 'exact',
           path: '/api/message-ops/stage/commit',
           handler: async (req, res) => {
-            if (req.method !== 'POST') return sendJson(res, 405, { ok: false, error: 'method not allowed' })
+            if (req.method !== 'POST') return sendJson(res, 405, { ok: false, error: 'method not allowed' }, earlyRejectHeaders(req))
             const body = await stageBody(req, res)
             if (body === undefined) return undefined
             if (typeof body.sessionId !== 'string' || body.sessionId.length === 0 || !isSessionId(body.sessionId)) {
@@ -4328,7 +4986,17 @@ export function apply(ctx, config) {
             }
             const disconnect = disconnectSignalOf(req, res)
             try {
-              const out = await withOpId(body, () => commitStage(targetCtx, body.sessionId, { signal: disconnect.signal }))
+              // 0.80.5：stage 代际纳入幂等指纹；读取失败/不存在时为 null（重试已提交动作仍可命中）。
+              const stage = readStage(body.sessionId)
+              const stageIdentity = stage
+                ? `${stage.kind}|${stage.seq}|${stage.upToSeq === null ? 'null' : stage.upToSeq}|${stage.createdAt}|${stage.opId || ''}`
+                : null
+              const out = await withOpId(
+                body,
+                () => commitStage(targetCtx, body.sessionId, { signal: disconnect.signal }),
+                '/api/message-ops/stage/commit',
+                stageIdentity,
+              )
               return sendJson(res, 200, out)
             } catch (err) {
               return sendFailure(res, err)
@@ -4342,11 +5010,11 @@ export function apply(ctx, config) {
 
     targetCtx.effect(
       () =>
-        host.register({
+        registerRoute({
           kind: 'exact',
           path: '/api/message-ops/stage/cancel',
           handler: async (req, res) => {
-            if (req.method !== 'POST') return sendJson(res, 405, { ok: false, error: 'method not allowed' })
+            if (req.method !== 'POST') return sendJson(res, 405, { ok: false, error: 'method not allowed' }, earlyRejectHeaders(req))
             const body = await stageBody(req, res)
             if (body === undefined) return undefined
             if (typeof body.sessionId !== 'string' || body.sessionId.length === 0 || !isSessionId(body.sessionId)) {
@@ -4366,6 +5034,7 @@ export function apply(ctx, config) {
             let cancelled = false
             try {
               cancelled = clearStage(body.sessionId)
+              autoCommitFailedGeneration.delete(key)
             } catch (err) {
               return sendFailure(res, storageError('cancel the staged action', 'the stage file', err, { logUnchanged: false }))
             }
@@ -4378,11 +5047,11 @@ export function apply(ctx, config) {
     // --- Session trash：删除整条会话（可逆），列表 / 恢复 / 永久清理 ----------
     targetCtx.effect(
       () =>
-        host.register({
+        registerRoute({
           kind: 'exact',
           path: '/api/message-ops/session/trash',
           handler: async (req, res) => {
-            if (req.method !== 'GET') return sendJson(res, 405, { ok: false, error: 'method not allowed' })
+            if (req.method !== 'GET') return sendJson(res, 405, { ok: false, error: 'method not allowed' }, earlyRejectHeaders(req))
             if (!(await fence(targetCtx, req, res))) return
             try {
               // 0.33.7（sec L2）：GET 不得有删除副作用。过期条目的清理改在
@@ -4407,24 +5076,31 @@ export function apply(ctx, config) {
      * @param {Function} run 真正的执行函数（返回要回给客户端的对象）
      * @returns {Promise<object>} 首次结果或缓存结果（附 `idempotent:true`）
      */
-    const withOpId = async (body, run) => {
+    const withOpId = async (body, run, route, stageIdentity = null) => {
       const opId = body && body.opId
       if (!OpIdStore.isValid(opId)) return run()
-      const cached = opIdStore.get(opId)
-      if (cached !== undefined) return { ...cached, idempotent: true }
-      const result = await run()
-      opIdStore.set(opId, result)
-      return result
+      const base = opIdFingerprint(route || '', body)
+      const fingerprint = stageIdentity ? `${base}|stage:${stageIdentity}` : base
+      try {
+        const { result, idempotent } = await opIdStore.run(opId, fingerprint, run)
+        if (!idempotent) return result
+        return result && typeof result === 'object' && !Array.isArray(result)
+          ? { ...cloneIdempotentResult(result), idempotent: true }
+          : result
+      } catch (error) {
+        if (error instanceof OpIdConflictError) throw new OpsError(error.message, 409)
+        throw error
+      }
     }
 
     const sessionAction = (path, action) =>
       targetCtx.effect(
         () =>
-          host.register({
+          registerRoute({
             kind: 'exact',
             path,
             handler: async (req, res) => {
-              if (req.method !== 'POST') return sendJson(res, 405, { ok: false, error: 'method not allowed' })
+              if (req.method !== 'POST') return sendJson(res, 405, { ok: false, error: 'method not allowed' }, earlyRejectHeaders(req))
               if (!(await writeFence(targetCtx, req, res))) return
               const body = await readFencedBody(req, res)
               if (body === undefined) return
@@ -4434,7 +5110,11 @@ export function apply(ctx, config) {
               const disconnect = disconnectSignalOf(req, res)
               try {
                 // 0.68.2：同一 opId 的重试直接返回首次结果（不再执行第二遍）。
-                const out = await withOpId(body, () => action(targetCtx, body, { signal: disconnect.signal }))
+                const out = await withOpId(
+                  body,
+                  () => action(targetCtx, body, { signal: disconnect.signal }),
+                  path,
+                )
                 return sendJson(res, 200, out)
               } catch (err) {
                 return sendFailure(res, err)
@@ -4498,13 +5178,13 @@ export function apply(ctx, config) {
     // 与会话日志无关，因此不需要会话写锁，只走入口围栏 + JSON Content-Type。
     targetCtx.effect(
       () =>
-        host.register({
+        registerRoute({
           kind: 'exact',
           path: '/api/message-ops/prefs',
           handler: async (req, res) => {
             try {
               if (req.method !== 'GET' && req.method !== 'POST') {
-                return sendJson(res, 405, { ok: false, error: 'method not allowed' })
+                return sendJson(res, 405, { ok: false, error: 'method not allowed' }, earlyRejectHeaders(req))
               }
               if (req.method === 'GET') {
                 if (!(await fence(targetCtx, req, res))) return

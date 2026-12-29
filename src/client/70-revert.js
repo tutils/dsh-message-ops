@@ -122,6 +122,8 @@
       return (
         (msgs || [])
           .filter(isActiveMarker)
+          // 0.80.6：非安全整数 seq 的 marker 无法作为可操作坐标（恢复会 POST 空 seq）。
+          .filter(m => Number.isSafeInteger(m.seq))
           // 0.14.0：排掉「自噬 marker」—— 它的 replace 区间恰好覆盖**另一条 marker**
           // （典型是 `startSeq === endSeq === 前一条 marker 的 seq`，content 为空）。
           // 这种记录不是用户做过的回滚，是旧版 dock 拿 marker 当目标留下的残迹；
@@ -188,6 +190,10 @@
       // 0.33.3（ui-live P2-5）：会话已被删除时不要在坏 id 上反复重拉（实测 80s 9 次 404）。
       const goneRef = useRef(null)
       const sessRef = useRef(sessionId) // 真正的「切了会话」判据（R1 回归修复）
+      // 0.80.8：异步结算时判断「组件是否仍停在发起请求的会话」。sessionId 是
+      // render 闭包值，切会话后旧闭包仍持有旧值；sidRef 永远指向最新渲染的会话。
+      const sidRef = useRef(sessionId)
+      sidRef.current = sessionId
       const landedSeqRef = useRef(0) // 已成功落地的最大请求序号（R2：失败不回滚）
       const [open, setOpen] = useState(false)
       const [markers, setMarkers] = useState(null) // 活跃回撤标记（已恢复的自动消失）
@@ -195,7 +201,85 @@
       const [restoring, setRestoring] = useState(null)
       const [confirmDiscard, setConfirmDiscard] = useState(false)
       const [note, setNote] = useState('')
+      // 0.80.7：非 404 加载失败的错误态（404 仍是「会话已不存在」→ 清空贴条，不报错误）。
+      const [loadError, setLoadError] = useState(null)
+      // 0.80.9：错误态重试的 busy 状态与焦点归宿（重试成功 → 头部按钮）。
+      const [retrying, setRetrying] = useState(false)
       const [styleInjected, setStyleInjected] = useState(false)
+      // 0.80.3（P2-2）：丢弃确认条的键盘/焦点管理。React 在提交阶段先写 ref 再跑
+      // effect，因此 effect 里可以直接聚焦确认条按钮；取消/确认/关闭时按意图归还焦点。
+      const headRef = useRef(null)
+      const discardLinkRef = useRef(null)
+      const discardDangerRef = useRef(null)
+      const discardCancelRef = useRef(null)
+      const confirmBoxRef = useRef(null)
+      const discardFocusIntentRef = useRef(null)
+      const dockRef = useRef(null)
+      const retryRef = useRef(null)
+      // 重试成功后的焦点归还意图；retrySeqRef 区分同一组件内先后发起的重试，
+      // 避免旧会话/旧重试的结算覆盖新状态。
+      const retryFocusIntentRef = useRef(false)
+      const retrySeqRef = useRef(0)
+      const retryingRef = useRef(false)
+
+      /**
+       * 标记是否至少能渲染出一行（有待恢复轮或合法 range）。标记被外部刷新清空 /
+       * 变成不可渲染后，贴条会整体卸载；此时必须撤掉展开态与确认态，否则新标记
+       * 出现时会把上次未完成的 alertdialog 静默重新武装。
+       */
+      const markersRenderable = Array.isArray(markers)
+        ? markers.some(
+            m =>
+              (Array.isArray(m.pendingTurns) &&
+                m.pendingTurns.some(t => t && typeof t === 'object' && Number.isSafeInteger(t.upTo))) ||
+              !!(m.range && Number.isSafeInteger(m.range.startSeq)),
+          )
+        : false
+      useEffect(() => {
+        if (markersRenderable) return
+        discardFocusIntentRef.current = null
+        setOpen(false)
+        setConfirmDiscard(false)
+      }, [markersRenderable])
+
+      useEffect(() => {
+        if (confirmDiscard) {
+          const target = discardCancelRef.current || discardDangerRef.current
+          if (target && typeof target.focus === 'function') target.focus()
+          return
+        }
+        const intent = discardFocusIntentRef.current
+        discardFocusIntentRef.current = null
+        if (!intent) return
+        const target = intent === 'link' ? discardLinkRef.current : headRef.current
+        if (target && typeof target.focus === 'function') target.focus()
+      }, [confirmDiscard])
+
+      // 0.80.9：重试成功（错误横幅卸载）后把焦点交还给头部按钮；重试失败时
+      // 忽略该意图——错误横幅仍在，焦点本来就留在重试按钮上。错误出现本身
+      // 不抢焦点（role=alert 负责播报），展开/收起与 Esc 行为保持不变。
+      useEffect(() => {
+        if (!retryFocusIntentRef.current || retrying) return
+        retryFocusIntentRef.current = false
+        if (loadError) return
+        const active = document.activeElement
+        // 只有焦点确实随重试按钮消失（body / documentElement / 原重试按钮）才归还；
+        // 用户在其它控件（含 composer）输入时不抢焦点。
+        const lost =
+          !active ||
+          active === document.body ||
+          active === document.documentElement ||
+          active === retryRef.current
+        if (!lost) return
+        const target = headRef.current || (markersRenderable ? dockRef.current : null)
+        if (target && typeof target.focus === 'function') {
+          target.focus()
+          return
+        }
+        // markers 全部消失时头部/贴条均已卸载：把焦点归还 composer。
+        const composer = findComposerTextarea()
+        if (composer && typeof composer.focus === 'function') composer.focus()
+      }, [loadError, retrying, markersRenderable])
 
       // 0.33.3：把会话切换广播出去。面板是独立 slot（拿不到 sessionId），没有这个
       // 信号就会一直展示旧会话的列表并对其执行写操作。必须放在 ref 声明之后的
@@ -221,34 +305,46 @@
         const tag = document.createElement('style')
         tag.id = 'dsh-message-ops-dock-style'
         tag.textContent = [
-          // 容器：rounded-xl + 0.5px 边框 + bg-layer-01（M1 修正令牌）
-          // 0.6.0 贴条（对齐 opencode）：宽度锁到输入卡片同源变量（uV2eYG_card 同款
-          // max-width），居中；margin-bottom:-5px 把 composerStack 的6px gap 压成
-          // **1px 视觉贴合**（实测基线 gap14→目标1）。
-          '.mopsRd{width:100%;max-width:var(--dsh-composer-card-max-width);margin-inline:auto;margin-bottom:calc(1px - var(--dsh-composer-stack-gap,6px));overflow:hidden;border-radius:var(--dsw-radius-md,12px);border:.5px solid var(--dsw-alias-border-l1,rgba(128,128,128,.25));background:var(--dsw-alias-bg-layer-1,#1e1e20)}',
-          // 头部 42px：图标 + label + 折叠预览 + 旋转 chevron
-          '.mopsRdHead{display:flex;width:100%;height:40px;align-items:center;gap:8px;padding:0 8px 0 16px;cursor:pointer;user-select:none;font:inherit;text-align:left;color:inherit;background:none;border:0;border-radius:0}',
+          // 容器：对齐官方独立 dock 卡片（Todo/Goal/Timeline/Queue）——
+          // box-sizing:border-box + width:calc(100% - 2*side-clearance - 4*dock-inset) +
+          // max-width:calc(card-max-width - 4*dock-inset)，左右各内缩 16px 与输入卡对齐；
+          // 外观无实 border（hairline 走 --dsw-elevation-panel），菜单表面 + 背景模糊。
+          // margin-bottom 把 composerStack 的 6px gap 压成 **1px 视觉贴合**（贴条是输入卡前最后一个 dock）。
+          // CSS 变量全部带 fallback，旧宿主缺变量时仍保持 16/8/912/6/12px 几何。
+          '.mopsRd{box-sizing:border-box;flex:none;width:calc(100% - 2 * var(--dsh-composer-side-clearance,16px) - 4 * var(--dsh-composer-dock-inset,8px));max-width:calc(var(--dsh-composer-card-max-width,912px) - 4 * var(--dsh-composer-dock-inset,8px));margin-inline:auto;margin-bottom:calc(1px - var(--dsh-composer-stack-gap,6px));overflow:hidden;border:0;--dsw-elevation-stroke-color:var(--dsw-alias-border-l1,rgba(128,128,128,.25));border-radius:var(--dsw-radius-md,12px);background:var(--dsw-specific-menu,var(--dsw-alias-bg-layer-1,#1e1e20));backdrop-filter:var(--dsw-menu-backdrop-filter,blur(40px) saturate(150%));box-shadow:var(--dsw-elevation-panel,0 0 0 .5px var(--dsw-alias-border-l1,rgba(128,128,128,.25)),0 3px 8px 0 rgba(0,0,0,.08),0 0 16px 0 rgba(0,0,0,.05));--dsh-scrollbar-thumb:var(--dsw-alias-scrollbar-bg-l2,var(--dsw-alias-border-l2,rgba(128,128,128,.3)));--dsh-scrollbar-thumb-hover:var(--dsw-alias-scrollbar-hover-l2,var(--dsw-alias-border-l3,rgba(128,128,128,.45)))}',
+          // 紧邻贴条的前一个 dock（典型是 QueueDock，order 20）自带负 margin-bottom
+          // 贴住输入卡；贴条移到 order 100 后它不再紧邻输入卡，负 margin 会与贴条重叠 3px。
+          // slot item 包裹层是 display:contents，实际 flex item 是其子元素，故用 :has()
+          // 选中“下一个兄弟里有 .mopsRd”的 slot item，只中和它的 margin-bottom（Todo/Goal/
+          // Timeline 底边距本就是 0，不受影响）。
+          '[data-slot="conversation.input.dock"] > [data-slot-item]:has(+ [data-slot-item] > .mopsRd) > *{margin-bottom:0}',
+          // 头部 36px（对齐官方单行卡片）：图标 + label + 折叠预览 + 旋转 chevron
+          '.mopsRdHead{box-sizing:border-box;display:flex;width:100%;height:36px;align-items:center;gap:8px;padding:4px 5px 4px 12px;cursor:pointer;user-select:none;font:inherit;text-align:left;color:inherit;background:none;border:0;border-radius:0}',
           '.mopsRdIcon{display:inline-flex;color:var(--dsw-alias-label-tertiary,#9a9aa0);flex:none}',
           '.mopsRdLabel{font-size:13px;font-weight:500;line-height:20px;letter-spacing:-.04px;flex:none;cursor:pointer;color:var(--dsw-alias-label-primary,inherit)}',
           '.mopsRdLabelCollapsed{color:var(--dsw-alias-label-secondary,#a8a8ae)}',
-          '.mopsRdPreview{min-width:0;flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:13px;font-weight:400;line-height:20px;letter-spacing:-.04px;cursor:pointer;color:var(--dsw-alias-label-tertiary,#9a9aa0)}',
+          '.mopsRdPreview{min-width:0;flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:13px;font-weight:400;line-height:20px;letter-spacing:-.04px;cursor:pointer;color:var(--dsw-alias-label-secondary,#61666b)}',
           '.mopsRdChevronWrap{margin-left:auto;flex:none;display:inline-flex;align-items:center}',
           '.mopsRdChevron{display:inline-flex;align-items:center;justify-content:center;width:28px;height:28px;color:var(--dsw-alias-label-tertiary,#9a9aa0)}',
-          '.mopsRdNote{padding:2px 16px 8px;font-size:12px;line-height:1.5;color:var(--dsw-alias-label-secondary,#a8a8ae)}',
+          '.mopsRdNote{padding:2px 12px 8px;font-size:12px;line-height:1.5;color:var(--dsw-alias-label-secondary,#a8a8ae)}',
+          '.mopsRdError{display:flex;align-items:center;gap:8px;padding:6px 12px 8px;font-size:12px;line-height:1.5;color:var(--dsw-alias-state-error-primary,#c63b32)}',
+          '.mopsRdErrorText{flex:1;min-width:0;overflow-wrap:anywhere}',
+          '.mopsRdRetry{flex:none;font:inherit;font-size:12px;line-height:18px;padding:2px 10px;border-radius:6px;cursor:pointer;color:var(--dsw-alias-label-primary,inherit);background:var(--dsw-alias-interactive-bg-hover,rgba(128,128,128,.12));border:1px solid var(--dsw-alias-border-l1,rgba(128,128,128,.2))}',
+          '.mopsRdRetry[aria-disabled="true"]{opacity:.55;cursor:default}',
           // 列表：24px 行 + neutral 小按钮（非文字链）
-          '.mopsRdList{display:flex;flex-direction:column;gap:8px;max-height:168px;overflow-y:auto;padding:1px 16px 12px}',
+          '.mopsRdList{display:flex;flex-direction:column;gap:8px;max-height:168px;overflow-y:auto;padding:1px 12px 12px}',
           '.mopsRdRow{display:flex;height:24px;min-width:0;align-items:center;gap:8px}',
           '.mopsRdRowText{min-width:0;flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:13px;font-weight:400;line-height:20px;letter-spacing:-.04px;color:var(--dsw-alias-label-secondary,#a8a8ae)}',
           '.mopsRdRestore{flex:none;font:inherit;font-size:12px;line-height:18px;padding:2px 10px;border-radius:6px;cursor:pointer;color:var(--dsw-alias-label-primary,inherit);background:var(--dsw-alias-interactive-bg-hover,rgba(128,128,128,.12));border:1px solid var(--dsw-alias-border-l1,rgba(128,128,128,.2));opacity:1}',
           '.mopsRdRestore:disabled{opacity:.45;cursor:default}',
           // 底部「放弃恢复（丢弃）」：quiet 文字链 + 二次确认条；危险动作用 error 色
-          '.mopsRdFoot{padding:0 16px 10px;display:flex;flex-direction:column;gap:6px}',
-          '.mopsRdDiscardLink{align-self:flex-start;font:inherit;font-size:12px;line-height:18px;padding:0;border:0;background:none;cursor:pointer;color:var(--dsw-alias-label-tertiary,#9a9aa0);text-decoration:underline;text-underline-offset:2px}',
+          '.mopsRdFoot{padding:0 12px 10px;display:flex;flex-direction:column;gap:6px}',
+          '.mopsRdDiscardLink{align-self:flex-start;font:inherit;font-size:12px;line-height:18px;padding:0;border:0;background:none;cursor:pointer;color:var(--dsw-alias-label-secondary,#61666b);text-decoration:underline;text-underline-offset:2px}',
           '.mopsRdDiscardLink:hover{color:var(--dsw-alias-label-secondary,#a8a8ae)}',
           '.mopsRdDiscardLink:disabled{opacity:.45;cursor:default;text-decoration:none}',
           '.mopsRdConfirm{display:flex;align-items:center;gap:8px;flex-wrap:wrap;padding:8px;border-radius:8px;background:var(--dsw-alias-bg-layer-2,rgba(128,128,128,.08))}',
           '.mopsRdConfirmText{flex:1;min-width:140px;font-size:12px;line-height:1.5;color:var(--dsw-alias-label-primary,inherit)}',
-          '.mopsRdDanger{flex:none;font:inherit;font-size:12px;line-height:18px;padding:2px 10px;border-radius:6px;cursor:pointer;color:#fff;background:var(--dsw-alias-state-error-primary,#c63b32);border:1px solid transparent}',
+          '.mopsRdDanger{flex:none;font:inherit;font-size:12px;line-height:18px;padding:2px 10px;border-radius:6px;cursor:pointer;color:#fff;background:var(--dsw-alias-state-error-primary,#e5484d);background:color-mix(in srgb,var(--dsw-alias-state-error-primary,#e5484d) 75%,#000);border:1px solid transparent}',
           '.mopsRdDanger:disabled{opacity:.5;cursor:default}',
           '.mopsRdCancel{flex:none;font:inherit;font-size:12px;line-height:18px;padding:2px 10px;border-radius:6px;cursor:pointer;color:var(--dsw-alias-label-secondary,#a8a8ae);background:none;border:1px solid var(--dsw-alias-border-l1,rgba(128,128,128,.2))}',
         ].join('')
@@ -265,15 +361,22 @@
         setShadowCount(0)
         setRestoring(null)
         setNote('')
+        setLoadError(null)
+        retryingRef.current = false
+        setRetrying(false)
+        retryFocusIntentRef.current = false
+        retrySeqRef.current += 1
         setOpen(false)
+        setConfirmDiscard(false)
+        discardFocusIntentRef.current = null
         const onChange = () => load()
         window.addEventListener(CHANGED_EVENT, onChange)
         // 0.59.0：其它标签页/窗口写盘成功也会广播 `changed`（见 00-core 的
         // `subscribeXtabChanges`）。本贴条按同一会话过滤后重拉一次；
         // 不可见标签页由总线延后到 visibilitychange，卸载（切会话/HMR）即退订。
         const offXtab = subscribeXtabChanges(change => {
-          const want = change && change.sessionId
-          if (want && bareSessionId(want) !== bareSessionId(sessionId)) return
+          const ids = typeof xtabChangeIds === 'function' ? xtabChangeIds(change) : []
+          if (ids.length > 0 && !ids.some(id => id === bareSessionId(sessionId))) return
           void load()
         })
         const load = () => {
@@ -289,8 +392,8 @@
           // `full:true` → 整表替换）；`cursor:null`（只读尾窗）自动退回全量。
           // 这样一次跨标签页写不再让贴条与注入器各自整表重拉一份。
           return loadPanelMessages(sessionId, 'full')
-            .then(({ data, rows }) => {
-              if (!alive || !data || !data.ok) return
+            .then(({ data, rows, stale }) => {
+              if (!alive || stale === true || !data || !data.ok) return
               // R2：只有**最新发起且仍未被更新的请求**的结果才允许落地。
               // 注意不能只看 reqSeq 是否等于当前发起序号 —— 后发请求若失败（fetchMessagesJson
               // 对非 2xx / ok!==true 会 throw，被下面 catch 吞掉），它的序号已被占用，
@@ -298,6 +401,7 @@
               // 故另记一个「已落地序号」，失败不回滚它。
               if (reqSeq <= landedSeqRef.current) return
               landedSeqRef.current = reqSeq
+              setLoadError(null)
               // 0.52.0：尾窗只读（会话日志过大）时贴条没有意义 —— 恢复会被服务端 413
               // 拒绝，残留的「恢复」按钮就是死操作。直接收起贴条。
               // 0.55.0：同上 —— 只读尾窗才收起贴条；裸 partial（>500 帧）照常工作。
@@ -312,7 +416,10 @@
               syncSyntheticTurnStyle(msgs, sessionId)
               const act = activeMarkers(msgs)
               setMarkers(act)
-              // 0.5.2（P2）：标题口径 = 标记 range 内 visible=false 的去重 seq 数
+              // 0.80.2（P2-6）：标题口径 = 标记 range 内 own（回滚/删除）遮蔽的去重
+              // seq 数。旧实现按 visible=false 会把编辑替换（editShadowed）与宿主压缩
+              // （ownShadowed:false）也算进「已回撤」。旧 payload 缺字段时由
+              // shadowKindOf 按 revert 兼容回退。
               const seen = new Set()
               for (const mk of act) {
                 // 0.23.0（深挖 S-2）：服务端 buildDerived 用 readReplaceOp 把 range
@@ -322,12 +429,23 @@
                 const start = Number.isSafeInteger(rng.startSeq) ? rng.startSeq : Number.isSafeInteger(rng.start) ? rng.start : mk.seq
                 const end = Number.isSafeInteger(rng.endSeq) ? rng.endSeq : Number.isSafeInteger(rng.end) ? rng.end : start
                 for (const m of msgs) {
-                  if (m && m.visible === false && typeof m.seq === 'number' && m.seq >= start && m.seq <= end) seen.add(m.seq)
+                  if (
+                    m &&
+                    typeof m.seq === 'number' &&
+                    m.seq >= start &&
+                    m.seq <= end &&
+                    shadowKindOf(m) === 'revert'
+                  ) {
+                    seen.add(m.seq)
+                  }
                 }
               }
               setShadowCount(seen.size)
             })
             .catch(reason => {
+              // 0.80.7：卸载/切会话或已有更新的成功落地后，旧请求的错误不得覆盖当前态。
+              // 0.80.8：旧请求失败不得覆盖当前态（含新请求在途时的短暂错误）。
+              if (!alive || reqSeq < landedSeqRef.current || reqSeq !== reqSeqRef.current) return
               // 0.39.1：判据可以用 `reason.status` 了（0.38.0 起 opsError 会挂 status）。
               // 真实服务端 404 的文案是 `session log not found`（不含「404」），只按文案
               // 匹配会让闸门恒 false → 会话被删/移走后每次 CHANGED/activity 都重打一次
@@ -339,10 +457,15 @@
                 // purge）。旧实现只设 goneRef，**保留上一次渲染出来的贴条行** —— 用户看到
                 // 一个指向已删除会话的可点「恢复」按钮，点下去才 404。这里与 restoreRow
                 // 的 404 分支同口径清空（摘行 + 收起 + 清计数），dock 立即消失。
+                setLoadError(null)
                 setMarkers([])
                 setShadowCount(0)
                 setOpen(false)
+                return
               }
+              // 0.80.7：非 404 失败（500/网络）不再静默保留旧 markers —— 显示本地化
+              // 错误横幅 + 重试按钮；旧 markers 保留作上下文，但操作在错误态下禁用。
+              setLoadError(errText(reason, t('panel.loadFail')))
             })
         }
 
@@ -416,20 +539,75 @@
         return () => clearTimeout(timer)
       }, [note])
 
+      // 0.80.7：错误横幅（非 404 加载失败）与重试入口。404 已在 load 的 catch 中清空。
+      // 0.80.9：重试期间按钮 aria-busy/aria-disabled（不用原生 disabled，避免焦点
+      // 掉到 body）；同步防重避免连点重复 GET；成功/失败/切会话均复位。
+      const retryLoad = () => {
+        if (retrying || retryingRef.current) return
+        retryingRef.current = true
+        const startedSid = sidRef.current
+        const token = ++retrySeqRef.current
+        retryFocusIntentRef.current = true
+        setRetrying(true)
+        Promise.resolve()
+          .then(() => {
+            const retry = loadRef.current
+            return typeof retry === 'function' ? retry() : undefined
+          })
+          .catch(() => {})
+          .finally(() => {
+            if (token !== retrySeqRef.current) return
+            if (bareSessionId(sidRef.current) !== bareSessionId(startedSid)) return
+            retryingRef.current = false
+            setRetrying(false)
+          })
+      }
+      const errorBanner = loadError
+        ? React.createElement(
+            'div',
+            { className: 'mopsRdError', role: 'alert', 'aria-busy': retrying ? 'true' : undefined },
+            React.createElement('span', { className: 'mopsRdErrorText' }, loadError),
+            React.createElement(
+              'button',
+              {
+                type: 'button',
+                className: 'mopsRdRetry',
+                ref: retryRef,
+                'aria-busy': retrying ? 'true' : undefined,
+                'aria-disabled': retrying ? 'true' : undefined,
+                onClick: retryLoad,
+              },
+              t('panel.retry'),
+            ),
+          )
+        : null
+
       // 0.19.0（spec §3.4）：去掉「markers 变化就自动折叠」。
       // 用户反馈：点开 dock 后一操作就被收回去，很烦。折叠状态只由用户
       // 点击 header / chevron 改变；恢复=重放的语义与文案保持不变。
       // 注意：不能整个删掉这个 useEffect 的「早退之前」位置约束 —— 这里只是
       // 不再写 setOpen(false)，Hooks 顺序不受影响（下方无其它 Hook 依赖它）。
-      if (!markers || !markers.length) return null
+      if (!markers || !markers.length) {
+        if (!errorBanner) return null
+        return React.createElement(
+          'div',
+          { className: 'mopsRd', role: 'region', 'aria-label': t('panel.loadFail'), ref: dockRef, tabIndex: -1 },
+          errorBanner,
+        )
+      }
 
       // 0.39.0：丢弃（discard）——服务端早已支持「只停用标记、不重放」，但 UI 只有
       // 「恢复」。用户在「这段对话我不想要了、也不想它回到会话末尾」时无处可去
       // （只能留着贴条）。语义对应 opencode 的 revert.commit：放弃回撤内容。
       const discardAll = () => {
-        if (restoring != null || running) return
+        if (restoring != null || running || loadError) return
         const targets = [...new Set((markers || []).map(m => m.seq))]
         if (!targets.length) return
+        const stillCurrent = () => bareSessionId(sidRef.current) === bareSessionId(sessionId)
+        const inFlightKey = bareSessionId(sessionId) + ':discard'
+        if (RESTORE_IN_FLIGHT.has(inFlightKey)) return
+        RESTORE_IN_FLIGHT.add(inFlightKey)
+        discardFocusIntentRef.current = 'head'
         setConfirmDiscard(false)
         setRestoring('discard')
         setNote('')
@@ -437,18 +615,20 @@
         Promise.resolve()
           .then(async () => {
             for (const seq of targets) {
-              const res = await fetchWithTimeout('/api/message-ops/restore', {
-                method: 'POST',
-                headers: { 'content-type': 'application/json' },
-                body: JSON.stringify({ sessionId, seq, discard: true }),
-              })
-              const r = await readOpsJson(res)
+              // 0.80.3（P2-8）：走统一写出口（15s 自适应超时 + 503 一次退避重试），
+              // 每个 marker 一个独立 opId（同一 opId 不同参数会被服务端幂等表拒绝）。
+              const r = await postWithLockRetry(
+                '/api/message-ops/restore',
+                { sessionId, seq, discard: true },
+                { opId: newOpId() },
+              )
               if (!r.ok) throw opsError(r.status, r.data)
             }
             return targets.length
           })
           .then(() => {
             notifyDone(doneText)
+            if (!stillCurrent()) return
             setNote(doneText)
             setMarkers([])
             setShadowCount(0)
@@ -461,6 +641,7 @@
             const isGone = status === 404
             const text = status === 409 ? t('dock.stale') : errText(reason, t('errorPrefix'))
             notifyDone(text, 'error')
+            if (!stillCurrent()) return
             setNote(text)
             if (isGone) {
               setMarkers([])
@@ -469,28 +650,34 @@
             }
             if (isGone || status === 409) emitChanged()
           })
-          .finally(() => setRestoring(null))
+          .finally(() => {
+            RESTORE_IN_FLIGHT.delete(inFlightKey)
+            if (stillCurrent()) setRestoring(prev => (prev === 'discard' ? null : prev))
+          })
       }
 
       const restoreRow = row => {
-        if (restoring != null || running) return
-        const key = rowKey(row)
+        if (restoring != null || running || loadError) return
+        const stillCurrent = () => bareSessionId(sidRef.current) === bareSessionId(sessionId)
+        const displayKey = rowKey(row)
+        // 0.80.8：防重集合必须按会话隔离 —— 旧 key 只有 seq:upTo，跨会话同 key
+        // 在途时另一个会话的恢复会被静默跳过。
+        const key = bareSessionId(sessionId) + ':' + displayKey
         if (RESTORE_IN_FLIGHT.has(key)) return
         RESTORE_IN_FLIGHT.add(key)
-        setRestoring(key)
+        setRestoring(displayKey)
+        const opId = newOpId()
         Promise.resolve()
           .then(() =>
-            // 0.32.2：裸 fetch 无超时 → 后端挂起时 restoring 永不复位，整条
-            // dock 的按钮永久禁用（只能刷新）。与面板同一 15s 口径。
-            fetchWithTimeout('/api/message-ops/restore', {
-              method: 'POST',
-              headers: { 'content-type': 'application/json' },
-              // 0.8.0：upToSeq 存在 → 按轮步进恢复（只重放到该 seq）
-              body: JSON.stringify(row.upTo != null ? { sessionId, seq: row.seq, upToSeq: row.upTo } : { sessionId, seq: row.seq }),
-            }),
+            // 0.80.3（P2-8）：统一走 postWithLockRetry（自适应超时 + 503 一次退避），
+            // 带 opId 让服务端幂等表识别「同一次恢复动作」的重试。
+            postWithLockRetry(
+              '/api/message-ops/restore',
+              row.upTo != null ? { sessionId, seq: row.seq, upToSeq: row.upTo } : { sessionId, seq: row.seq },
+              { opId },
+            ),
           )
-          .then(async res => {
-            const r = await readOpsJson(res)
+          .then(async r => {
             if (!r.ok) throw opsError(r.status, r.data)
             const data = r.data
             const doneText = t('done.restore', {
@@ -498,6 +685,7 @@
               s: String(data.skipped != null ? data.skipped : 0),
             })
             notifyDone(doneText)
+            if (!stillCurrent()) return
             setNote(doneText)
             // 0.30.0：复位只留在 finally —— 重拉（约 30–150ms）窗口内按钮不能再次可点，
             // 否则连点会重复重放同一批消息。
@@ -505,7 +693,7 @@
             // 0.26.0：统一走 safeOpenSession（失败 warn —— 审计 §2.3 指出的 6 处吞错之一）
             // F2：POST 期间用户可能已切到别的会话（组件不取消在途 promise）。
             // 切走了就别 openSession 把人拽回 A —— 反馈照常给，视图不动。
-            if (bareSessionId(__currentSessionId) !== bareSessionId(sessionId)) {
+            if (!stillCurrent() || bareSessionId(__currentSessionId) !== bareSessionId(sessionId)) {
               setNote(doneText)
               return
             }
@@ -519,7 +707,16 @@
             if (__refreshSurface) __refreshSurface(sessionId)
             // F8：本地先摘掉这一行（给即时反馈，且重拉失败时不留下可点的死行）。
             setMarkers(prev => (prev ? prev.filter(m => m.seq !== row.seq) : prev))
+            // 0.80.19：按会话判断写代际 —— 无关会话的 stage/缓存作废不得跳过本次直读；
+            // 本会话写代际变化（或全局清全部）仍然作废这次直读。
+            const restoreGen = panelMessagesWriteSnapshot(sessionId)
+            const restoreReqSeq = reqSeqRef.current
             const fresh = await fetchMessagesJson('/api/message-ops/messages?sessionId=' + encodeURIComponent(sessionId)).catch(() => null)
+            // 0.80.6：等待期间用户可能已切到别的会话；旧会话的 marker 不得写进新会话视图。
+            if (!stillCurrent() || bareSessionId(__currentSessionId) !== bareSessionId(sessionId)) return
+            // 0.80.18：等待期间又发生写操作/新一轮刷新时，这次直读可能是写前响应：
+            // 不得拿过期行表覆盖更新的 markers（由其触发的重拉负责落地）。
+            if (panelMessagesWriteSnapshot(sessionId) !== restoreGen || reqSeqRef.current !== restoreReqSeq) return
             if (fresh && fresh.ok) setMarkers(activeMarkers(fresh.messages || []))
             else loadRef.current()
           })
@@ -529,6 +726,7 @@
             const isGone = status === 404
             const text = isStale ? t('dock.stale') : errText(reason, t('errorPrefix'))
             notifyDone(text, 'error')
+            if (!stillCurrent()) return
             setNote(text)
             // 409（标记已被后续回撤取代 / 已恢复）时这一行已经失效：重拉列表把它摘掉，
             // 否则用户会对着一个点了就报错的死按钮继续点。
@@ -543,8 +741,47 @@
           })
           .finally(() => {
             RESTORE_IN_FLIGHT.delete(key)
-            setRestoring(null)
+            if (stillCurrent()) setRestoring(prev => (prev === displayKey ? null : prev))
           })
+      }
+
+      const cancelDiscard = () => {
+        discardFocusIntentRef.current = 'link'
+        setConfirmDiscard(false)
+      }
+
+      const onConfirmKeyDown = e => {
+        if (!confirmDiscard || !e) return
+        if (e.key === 'Escape') {
+          e.preventDefault()
+          e.stopPropagation()
+          cancelDiscard()
+          return
+        }
+        if (e.key !== 'Tab') return
+        const buttons = [discardDangerRef.current, discardCancelRef.current].filter(Boolean)
+        if (!buttons.length) return
+        const active = typeof document !== 'undefined' ? document.activeElement : null
+        const first = buttons[0]
+        const last = buttons[buttons.length - 1]
+        const focus = el => {
+          if (el && typeof el.focus === 'function') el.focus()
+        }
+        if (!buttons.includes(active)) {
+          e.preventDefault()
+          e.stopPropagation()
+          focus(e.shiftKey ? last : first)
+          return
+        }
+        if (e.shiftKey && active === first) {
+          e.preventDefault()
+          e.stopPropagation()
+          focus(last)
+        } else if (!e.shiftKey && active === last) {
+          e.preventDefault()
+          e.stopPropagation()
+          focus(first)
+        }
       }
 
       // 0.5.2（P2）：标题报「被遮蔽消息数」而非标记数——一个 revert 可遮蔽数百条。
@@ -575,13 +812,13 @@
             {
               type: 'button',
               className: 'mopsRdRestore',
-              disabled: restoring != null || running,
-              // 运行中禁用时 title 必须说「为什么不能点」，而不是继续讲恢复语义（RD-1）。
+              disabled: restoring != null || running || !!loadError,
+              // 运行中/加载失败禁用时 title 必须说「为什么不能点」，而不是继续讲恢复语义（RD-1）。
               // 0.10.2 专家组评估结论：唯一「严重度=高」的真实缺口是 restore 为**重放**语义 ——
               // 消息带新 seq 落到会话末尾，**不会回到原位**（引擎 SurfaceOp 只有 append/replace，
               // 不存在解除遮蔽的原语）。用户点下去看到消息"搬家到底部"会以为出 bug，
               // 所以把语义写在按钮上，别让人靠猜。
-              title: running ? t('panel.running') : t('dock.restoreHint'),
+              title: loadError ? loadError : running ? t('panel.running') : t('dock.restoreHint'),
               onClick: () => restoreRow(row),
             },
             restoring === rowKey(row) ? t('dock.restoring') : t('dock.restore'),
@@ -601,13 +838,19 @@
         // 直接标出来，别让用户以为它是一轮真实对话。
         const span = rng ? (rng.endSeq > rng.startSeq ? 'seq ' + rng.startSeq + '..' + rng.endSeq : '#' + rng.startSeq) : ''
         const rangeSnippet = span
-        if (Array.isArray(mk.pendingTurns) && mk.pendingTurns.length > 0) {
-          for (const t of mk.pendingTurns) {
+        // 0.80.6：pendingTurns 来自网络响应，非法项（null/非对象/缺安全整数 upTo）
+        // 会让渲染抛错或生成点了就失败的死行 —— 跳过它们，只渲染可恢复的轮。
+        const pendingTurns = Array.isArray(mk.pendingTurns)
+          ? mk.pendingTurns.filter(t => t && typeof t === 'object' && Number.isSafeInteger(t.upTo))
+          : []
+        if (pendingTurns.length > 0) {
+          for (const t of pendingTurns) {
+            const preview = String(t.preview == null ? '' : t.preview)
             dockRows.push({
               seq: mk.seq,
               upTo: t.upTo,
-              preview: t.preview,
-              snippet: t.preview + (t.count > 1 ? ' (+' + (t.count - 1) + ')' : ''),
+              preview,
+              snippet: preview + (Number.isSafeInteger(t.count) && t.count > 1 ? ' (+' + (t.count - 1) + ')' : ''),
             })
           }
         } else if (rng) {
@@ -617,7 +860,14 @@
 
       // 没有任何可恢复行（老版本/外部写入的、没有 range 的 marker）→ 整个贴条不渲染，
       // 否则用户点开的是一个空盒子。
-      if (dockRows.length === 0) return null
+      if (dockRows.length === 0) {
+        if (!errorBanner) return null
+        return React.createElement(
+          'div',
+          { className: 'mopsRd', role: 'region', 'aria-label': t('panel.loadFail'), ref: dockRef, tabIndex: -1 },
+          errorBanner,
+        )
+      }
       // 折叠态预览 = 第一条待恢复轮的内容（不是 marker 自己的「[消息回滚] …seq N」notice）。
       const preview = dockPreviewOf(dockRows)
 
@@ -647,17 +897,25 @@
 
       return React.createElement(
         'div',
-        { className: 'mopsRd', role: 'region', 'aria-label': label },
+        { className: 'mopsRd', role: 'region', 'aria-label': label, ref: dockRef },
         React.createElement(
           'button',
           {
             type: 'button',
             className: 'mopsRdHead',
+            ref: headRef,
             // 头部自己就是展开/收起控件：键盘可达、有 aria-expanded/aria-controls；
             // chevron 只是装饰（aria-hidden），避免嵌套交互元素。
             'aria-expanded': open,
-            'aria-controls': LIST_ID,
-            onClick: () => setOpen(v => !v),
+            // 列表只在展开时挂载：折叠态不得输出指向不存在节点的 aria-controls。
+            'aria-controls': open ? LIST_ID : undefined,
+            onClick: () => {
+              if (open) {
+                discardFocusIntentRef.current = null
+                setConfirmDiscard(false)
+              }
+              setOpen(v => !v)
+            },
           },
           React.createElement(
             'span',
@@ -684,6 +942,7 @@
           open ? null : React.createElement('span', { className: 'mopsRdPreview', title: preview }, preview),
           React.createElement('span', { className: 'mopsRdChevronWrap', 'aria-hidden': 'true' }, chevron),
         ),
+        errorBanner,
         note
           ? React.createElement('div', { className: 'mopsRdNote', role: 'status' }, note)
           : null,
@@ -695,16 +954,28 @@
               confirmDiscard
                 ? React.createElement(
                     'div',
-                    { className: 'mopsRdConfirm', role: 'alertdialog', 'aria-label': t('dock.discardYes') },
+                    {
+                      className: 'mopsRdConfirm',
+                      role: 'alertdialog',
+                      'aria-label': t('dock.discardYes'),
+                      ref: confirmBoxRef,
+                      onKeyDown: onConfirmKeyDown,
+                    },
                     React.createElement('span', { className: 'mopsRdConfirmText' }, t('dock.discardConfirm', { n: String(shadowCount) })),
                     React.createElement(
                       'button',
-                      { type: 'button', className: 'mopsRdDanger', disabled: restoring != null || running, onClick: discardAll },
+                      {
+                        type: 'button',
+                        className: 'mopsRdDanger',
+                        ref: discardDangerRef,
+                        disabled: restoring != null || running || !!loadError,
+                        onClick: discardAll,
+                      },
                       restoring === 'discard' ? t('dock.discarding') : t('dock.discardYes'),
                     ),
                     React.createElement(
                       'button',
-                      { type: 'button', className: 'mopsRdCancel', onClick: () => setConfirmDiscard(false) },
+                      { type: 'button', className: 'mopsRdCancel', ref: discardCancelRef, onClick: cancelDiscard },
                       t('dock.discardCancel'),
                     ),
                   )
@@ -713,9 +984,14 @@
                     {
                       type: 'button',
                       className: 'mopsRdDiscardLink',
-                      disabled: restoring != null || running,
-                      title: t('dock.discardHint'),
-                      onClick: () => setConfirmDiscard(true),
+                      ref: discardLinkRef,
+                      disabled: restoring != null || running || !!loadError,
+                      title: loadError ? loadError : t('dock.discardHint'),
+                      onClick: () => {
+                        if (restoring != null || running || loadError) return
+                        discardFocusIntentRef.current = null
+                        setConfirmDiscard(true)
+                      },
                     },
                     t('dock.discardLink'),
                   ),

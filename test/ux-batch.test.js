@@ -17,22 +17,32 @@ test('贴条头部是 button（键盘可达）+ chevron 只是装饰', () => {
   const head = src.slice(at - 120, at + 320)
   assert.match(head, /type: 'button'/, '头部必须真的是 button（div+onClick 键盘不可达）')
   assert.match(head, /'aria-expanded': open/, '头部必须带 aria-expanded')
-  assert.match(head, /'aria-controls': LIST_ID/, '头部必须带 aria-controls')
+  assert.match(head, /'aria-controls': open \? LIST_ID : undefined/, '头部展开时才输出 aria-controls（折叠态不指向悬空 id）')
   // 头部内不得再嵌 button（嵌套交互元素会被读屏念两遍）
   assert.doesNotMatch(src, /'aria-label': open \? t\('dock\.collapse'\)/, 'chevron 不该再是独立 button')
 })
 
 test('贴条：无待恢复行时不渲染空列表', () => {
-  assert.match(src, /if \(dockRows\.length === 0\) return null/, '空 dock 会让用户点开一个空盒子')
+  // 0.80.7：无待恢复行且无加载错误时仍返回 null；只有错误横幅需要渲染错误壳。
+  assert.match(
+    src,
+    /if \(dockRows\.length === 0\) \{\s*if \(!errorBanner\) return null/,
+    '空 dock 会让用户点开一个空盒子；仅错误态渲染错误壳',
+  )
 })
 
 test('贴条：restoring 只在 finally 复位（重拉窗口内不能重复点）', () => {
   const start = src.indexOf('const restoreRow = row =>')
   assert.ok(start > 0, '找不到 restoreRow')
-  const body = src.slice(start, start + 4200)
-  const thenPart = body.slice(0, body.indexOf('.finally('))
-  assert.doesNotMatch(thenPart, /setRestoring\(null\)/, '.then 里提前复位 → 连点会重复重放')
-  assert.match(body.slice(body.indexOf('.finally(')), /setRestoring\(null\)/, 'finally 仍必须复位')
+  const end = src.indexOf('const cancelDiscard = () =>', start)
+  assert.ok(end > start, '找不到 restoreRow 的结束边界')
+  const body = src.slice(start, end)
+  const finallyAt = body.indexOf('.finally(')
+  const thenPart = body.slice(0, finallyAt)
+  const finallyPart = body.slice(finallyAt)
+  assert.doesNotMatch(thenPart, /setRestoring\((null|prev)/, '.then 里提前复位 → 连点会重复重放')
+  assert.match(finallyPart, /RESTORE_IN_FLIGHT\.delete\(key\)/, 'finally 必须释放防重集合')
+  assert.match(finallyPart, /setRestoring\(prev =>/, 'finally 仍必须复位（仅当前会话/当前行）')
 })
 
 test('贴条：409 有本地化说明，不是静默摘行', () => {

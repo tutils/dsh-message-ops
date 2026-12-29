@@ -6,12 +6,13 @@
  * `exposeAgentTool: true` 才恢复 0.61.0 的行为。这里锁的就是这个默认值与开关语义。
  */
 import test from 'node:test'
+import { makeTempDir } from './_tmp.js'
 import assert from 'node:assert/strict'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 
-process.env.DSH_HOME = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-msgops-toolgate-'))
+process.env.DSH_HOME = makeTempDir('dsh-msgops-toolgate-')
 const { apply, _internals } = await import('../src/index.js')
 const { validateConfig } = _internals
 
@@ -88,7 +89,11 @@ test('validateConfig：exposeAgentTool 只接受布尔，默认 false，未知�
 test('默认关闭不影响 HTTP 面：路由仍全部注册', () => {
   const h = makeCtx()
   apply(h.ctx)
-  assert.equal(h.ctx.registrations.length, 18, 'HTTP 端点与工具开关无关（0.74.0 移除仅对话框使用的 session/info）')
+  assert.equal(
+    h.ctx.registrations.length,
+    19,
+    'HTTP 端点与工具开关无关（0.74.0 移除仅对话框使用的 session/info；0.80.0 新增 /api/message-ops/edit）',
+  )
 })
 
 test('工具定义本身未被削弱：开关关闭时 createMessageOpsTool 仍可构造（能力保留）', async () => {

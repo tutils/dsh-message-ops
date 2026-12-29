@@ -22,6 +22,11 @@
      *   它 0 个读取方，留着只会让后来者以为还有一条「最后一次已知」的退路。）
      */
     var __inputActionsBySession = new Map()
+    // 0.80.3（P2-8）：同会话可能同时挂载多个 MsgSlotActions / RevertDock 实例，
+    // 它们共享同一个 InputActions 对象。只按值相等删除会让任一实例卸载就清空
+    // 整条登记；这里按「会话 → 实例 → 引用计数」记录存活实例，当前值取最近
+    // 仍存活的实例（最新挂载优先，卸载后回退到仍在挂载的旧实例）。
+    var __inputActionsLive = new Map()
 
     /** 会话键归一：`session-x` 与 `x` 视为同一会话（宿主两种拼写都会传）。 */
     function sessionKeyOf(sessionId) {
@@ -39,19 +44,47 @@
       return __inputActionsBySession.get(key) || null
     }
 
+    /** 依据存活实例表刷新当前会话的当前 InputActions（空表时删除键）。 */
+    function syncInputActionsCurrent(key) {
+      const live = __inputActionsLive.get(key)
+      if (!live || live.size === 0) {
+        __inputActionsLive.delete(key)
+        __inputActionsBySession.delete(key)
+        return
+      }
+      let latest = null
+      for (const instance of live.keys()) latest = instance
+      if (latest) __inputActionsBySession.set(key, latest)
+      else __inputActionsBySession.delete(key)
+    }
+
     /** 捕获：会话挂载时登记它自己的 InputActions。 */
     function rememberInputActions(sessionId, inputActions) {
       if (!inputActions || typeof inputActions.setDraft !== 'function') return
       const key = sessionKeyOf(sessionId)
       if (key == null) return
-      __inputActionsBySession.set(key, inputActions)
+      let live = __inputActionsLive.get(key)
+      if (!live) {
+        live = new Map()
+        __inputActionsLive.set(key, live)
+      }
+      const count = live.get(inputActions) || 0
+      // 重新登记视为最新挂载：先删再插，保持 Map 插入序即「最近挂载」顺序。
+      if (live.has(inputActions)) live.delete(inputActions)
+      live.set(inputActions, count + 1)
+      syncInputActionsCurrent(key)
     }
 
-    /** 卸载：只在登记的仍是这一个实例时才删，避免把同会话新挂的实例删掉。 */
+    /** 卸载：引用计数归零才移除该实例；不会影响同会话仍在挂载的其它实例。 */
     function forgetInputActions(sessionId, inputActions) {
       const key = sessionKeyOf(sessionId)
       if (key == null) return
-      if (__inputActionsBySession.get(key) === inputActions) __inputActionsBySession.delete(key)
+      const live = __inputActionsLive.get(key)
+      if (!live || !live.has(inputActions)) return
+      const count = live.get(inputActions)
+      if (count > 1) live.set(inputActions, count - 1)
+      else live.delete(inputActions)
+      syncInputActionsCurrent(key)
     }
     var __uiWorkspace = null
     var __currentSessionId = null
@@ -207,6 +240,8 @@
           '.mopsTrashChip{position:fixed;right:16px;bottom:16px;z-index:40;display:inline-flex;align-items:center;gap:6px;padding:7px 12px;border-radius:999px;border:1px solid var(--dsw-alias-border-l2,#e6e6e6);background:var(--dsw-alias-bg-layer-1,#fff);color:var(--dsw-alias-label-primary,#0f1115);box-shadow:0 6px 20px rgba(15,17,21,.16);font:inherit;font-size:12px;line-height:1.2;cursor:pointer}',
           '.mopsTrashChip:hover{background:var(--dsw-alias-interactive-bg-hover,rgba(128,128,128,.14))}',
           '.mopsTrashChip:focus-visible{outline:2px solid var(--dsw-alias-interactive-border-focus,#2f6feb);outline-offset:2px}',
+          '.mopsTrashStale{border-color:var(--dsw-alias-state-error-primary,#c63b32)}',
+          '.mopsTrashWarn{display:inline-flex;align-items:center;justify-content:center;width:14px;height:14px;border-radius:50%;background:var(--dsw-alias-state-error-primary,#e5484d);background:color-mix(in srgb,var(--dsw-alias-state-error-primary,#e5484d) 75%,#000);color:#fff;font-size:10px;font-weight:600;line-height:1;flex:none}',
           '.mopsPanel button{font:inherit;color:inherit;border-radius:0}',
           '.mopsPanelHead{display:flex;align-items:flex-start;justify-content:space-between;gap:12px;padding:16px 18px 12px;border-bottom:1px solid var(--dsw-alias-border-l2,#e6e6e6)}',
           // 0.58.0：面板内 10–12px 小字原先用 `label-tertiary`（宿主浅色下 #81858c
@@ -263,13 +298,13 @@
           '.mopsPanelKicker{display:none}',
           '.mopsPanelHead>div:first-child{flex:1;min-width:0}',
           '.mopsSeqStack{display:flex;flex-direction:column;gap:2px;line-height:1;min-width:0;overflow:hidden}',
-          '.mopsTurnTag{font-size:9.5px;line-height:11px;color:var(--dsw-alias-label-tertiary,#8b8b90);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}',
+          '.mopsTurnTag{font-size:9.5px;line-height:11px;color:var(--dsw-alias-label-secondary,#61666b);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}',
           '.mopsRow.turnStart::before{content:\'\';position:absolute;left:6px;right:6px;top:0;height:1px;background:var(--dsw-alias-border-l2,rgba(128,128,128,.22))}',
           '.mopsPanelTitle{font-size:14px;font-weight:600;line-height:20px;letter-spacing:0;margin:0;max-width:100%;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}',
           '.mopsPanelSubWrap{display:flex;align-items:center;gap:6px;margin-top:4px;min-width:0}',
-          '.mopsPanelIdChip{display:inline-flex;align-items:center;gap:5px;max-width:100%;height:20px;padding:0 7px;border-radius:999px;border:1px solid var(--dsw-alias-border-l2,rgba(128,128,128,.26));background:var(--dsw-alias-bg-base,transparent);color:var(--dsw-alias-label-tertiary,#8b8b90);font-size:10.5px;line-height:18px;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;cursor:pointer;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}',
+          '.mopsPanelIdChip{display:inline-flex;align-items:center;gap:5px;max-width:100%;height:20px;padding:0 7px;border-radius:999px;border:1px solid var(--dsw-alias-border-l2,rgba(128,128,128,.26));background:var(--dsw-alias-bg-base,transparent);color:var(--dsw-alias-label-secondary,#61666b);font-size:10.5px;line-height:18px;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;cursor:pointer;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}',
           '.mopsPanelIdChip:hover{color:var(--dsw-alias-label-secondary,#61666b);background:var(--dsw-alias-interactive-bg-hover,rgba(15,17,21,.06))}',
-          '.mopsPanelSubHint{font-size:11px;color:var(--dsw-alias-label-tertiary,#8b8b90);white-space:nowrap}',
+          '.mopsPanelSubHint{font-size:11px;color:var(--dsw-alias-label-secondary,#61666b);white-space:nowrap}',
           '.mopsPanelClose{width:30px;height:30px;border:0;border-radius:8px;background:transparent;cursor:pointer;font-size:18px;line-height:1;flex:none;color:var(--dsw-alias-label-secondary,#61666b);transition:background .12s}',
           '.mopsPanelClose:hover{background:var(--dsw-alias-interactive-bg-hover,rgba(15,17,21,.07))}',
           '.mopsPanelClose:focus-visible{outline:2px solid var(--dsw-alias-brand-primary,#4d6bfe);outline-offset:1px}',
@@ -296,14 +331,14 @@
           '.mopsRow::after{content:\'\';position:absolute;left:16px;right:12px;bottom:0;height:1px;background:var(--dsw-alias-border-l1,rgba(128,128,128,.12))}',
           '.mopsRow:hover{background:var(--dsw-alias-interactive-bg-hover,rgba(15,17,21,.05))}',
           '.mopsRow.on{background:color-mix(in srgb,var(--dsw-alias-brand-primary,#4d6bfe) 12%,transparent);box-shadow:inset 3px 0 0 var(--dsw-alias-brand-primary,#4d6bfe)}',
-          '.mopsSeq{font-size:10.5px;color:var(--dsw-alias-label-tertiary,#8b8b90);font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-variant-numeric:tabular-nums}',
+          '.mopsSeq{font-size:10.5px;color:var(--dsw-alias-label-secondary,#61666b);font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-variant-numeric:tabular-nums}',
           '.mopsRole{display:flex;align-items:center;gap:5px;width:100%;font-size:11px;color:var(--dsw-alias-label-secondary,#61666b);min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}',
           '.mopsRole::before{content:\'\';width:6px;height:6px;border-radius:999px;flex:none;background:var(--dsw-alias-label-tertiary,#b8b8bc)}',
           '.mopsRole[data-role="user"]::before{background:var(--dsw-alias-state-business-primary,#4d6bfe)}',
           '.mopsRole[data-role="assistant"]::before{background:var(--dsw-alias-state-success-primary,#12a150)}',
           '.mopsRole[data-role="tool"]::before{background:var(--dsw-alias-state-warning-primary,#d97706)}',
           '.mopsSnippet{font-size:12.5px;line-height:18px;color:var(--dsw-alias-label-primary,#0f1115);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}',
-          '.mopsClock{font-size:10.5px;color:var(--dsw-alias-label-tertiary,#8b8b90);font-variant-numeric:tabular-nums;text-align:right;white-space:nowrap}',
+          '.mopsClock{font-size:10.5px;color:var(--dsw-alias-label-secondary,#61666b);font-variant-numeric:tabular-nums;text-align:right;white-space:nowrap}',
           '.mopsRowBadge{display:inline-block;margin-right:5px;padding:0 5px;border-radius:999px;font-size:10px;line-height:15px;background:var(--dsw-alias-interactive-bg-hover,rgba(128,128,128,.2));color:var(--dsw-alias-label-secondary,#61666b)}',
           // 详情：卡片化，去掉整条空白带
           '.mopsDetail{flex:none;overflow-y:auto;max-height:37%;margin:8px 12px 10px;border-radius:12px;border:1px solid var(--dsw-alias-border-l1,rgba(128,128,128,.18));background:var(--dsw-alias-bg-base,rgba(128,128,128,.04));padding:12px 14px}',
@@ -368,7 +403,7 @@
           // （与 0.59.0 的 warn 横幅回落一致）；混色/基础规则的每个 var() 都带显式
           // 十六进制兜底，旧宿主缺令牌也不会变成继承色/黑。
           '.mopsPartial{padding:7px 18px;font-size:11px;border-left:3px solid var(--dsw-alias-state-warn-primary,#9a6500);background:rgba(154,101,0,.06);color:var(--dsw-alias-state-warn-primary,#9a6500)}',
-          '@supports (color:color-mix(in srgb,red 50%,blue)){.mopsBanner.warn{color:color-mix(in srgb,var(--dsw-alias-state-warn-primary,#9a6500) 55%,var(--dsw-alias-label-primary,#0f1115))}.mopsBanner.err{color:color-mix(in srgb,var(--dsw-alias-state-error-primary,#c63b32) 55%,var(--dsw-alias-label-primary,#0f1115))}.mopsBanner.ok{color:color-mix(in srgb,var(--dsw-alias-state-success-primary,#2f7d4a) 55%,var(--dsw-alias-label-primary,#0f1115))}.mopsPartial{color:color-mix(in srgb,var(--dsw-alias-state-warn-primary,#9a6500) 55%,var(--dsw-alias-label-primary,#0f1115));border-left-color:color-mix(in srgb,var(--dsw-alias-state-warn-primary,#9a6500) 55%,var(--dsw-alias-label-primary,#0f1115))}}',
+          '@supports (color:color-mix(in srgb,red 50%,blue)){.mopsBanner.warn{color:color-mix(in srgb,var(--dsw-alias-state-warn-primary,#9a6500) 55%,var(--dsw-alias-label-primary,#0f1115))}.mopsBanner.err{color:color-mix(in srgb,var(--dsw-alias-state-error-primary,#c63b32) 55%,var(--dsw-alias-label-primary,#0f1115))}.mopsBanner.ok{color:color-mix(in srgb,var(--dsw-alias-state-success-primary,#2f7d4a) 55%,var(--dsw-alias-label-primary,#0f1115))}.mopsPartial{color:color-mix(in srgb,var(--dsw-alias-state-warn-primary,#9a6500) 55%,var(--dsw-alias-label-primary,#0f1115));border-left-color:color-mix(in srgb,var(--dsw-alias-state-warn-primary,#9a6500) 55%,var(--dsw-alias-label-primary,#0f1115))}.mopsAction.danger,.mopsDanger{color:color-mix(in srgb,var(--dsw-alias-state-error-primary,#c63b32) 55%,var(--dsw-alias-label-primary,#0f1115))}}',
           '.mopsConfirm{position:absolute;inset:0;z-index:2;background:var(--dsw-alias-bg-layer-1,#fff);display:flex;flex-direction:column;justify-content:center;padding:28px 24px;gap:10px}',
           '.mopsConfirm h3{margin:0;font-size:15px}',
           '.mopsConfirm p{margin:0;font-size:12px;color:var(--dsw-alias-label-secondary,#6b6b70)}',

@@ -30,8 +30,18 @@
  * @module dsh-message-ops/derived-incremental
  */
 
-import { MAX_SPAN, buildRestoreIndex, expandSourceSeqs, restoreProgressFromIndex } from './ops-core.js'
-import { computeShadowed, listMessages, looksLikeOwnMarker, messageTextFull, readReplaceOp, turnBounds } from './session-file.js'
+import { MAX_SPAN, buildRestoreIndex, isOwnMarkerEvent, restoreProgressFromIndex } from './ops-core.js'
+import {
+  computeShadowAttribution,
+  expandEditSourceSeqs,
+  chargeForwardShadowRange,
+  listMessages,
+  looksLikeEditMarker,
+  looksLikeOwnMarker,
+  messageTextFull,
+  readReplaceOp,
+  turnBounds,
+} from './session-file.js'
 
 /** 派生对象 → 增量状态（WeakMap 与 derived 同生共死；不额外驻留）。 */
 const stateByDerived = new WeakMap()
@@ -214,7 +224,9 @@ function applyInternal(derived, batch, ctx) {
     const range = readReplaceOp(e)
     if (range) {
       if (e.type !== 'system/message') fail('replace surfaceOp is only supported on own system/message markers', { seq: e.seq })
-      if (!looksLikeOwnMarker(e)) fail('replace surfaceOp without message-ops marker identity', { seq: e.seq })
+      if (!looksLikeOwnMarker(e) && !looksLikeEditMarker(e)) {
+        fail('replace surfaceOp without message-ops marker identity', { seq: e.seq })
+      }
       if (data && Number.isSafeInteger(data.restoresSeq)) fail('an event cannot be both a marker and a restore notice', { seq: e.seq })
     } else if (e.surfaceOp !== undefined && e.surfaceOp !== 'append') {
       fail('unsupported surfaceOp in batch', { seq: e.seq })
@@ -223,7 +235,7 @@ function applyInternal(derived, batch, ctx) {
       if (e.type !== 'system/message') fail('restoresSeq notices are only supported on system/message', { seq: e.seq })
       const restoredSeqs = Array.isArray(data.restoredSourceSeqs) ? data.restoredSourceSeqs.filter(q => Number.isSafeInteger(q)) : null
       notices.push({ restoresSeq: data.restoresSeq, restoredSeqs, discarded: data.discarded === true })
-    } else if (e.type === 'system/message' && !range && looksLikeOwnMarker(e)) {
+    } else if (e.type === 'system/message' && !range && (looksLikeOwnMarker(e) || looksLikeEditMarker(e))) {
       // 本插件写的 system/message 只有两类：replace marker 与 restoresSeq notice。缺
       // surfaceOp 的“marker 形状”消息说明事件被宿主/调用方剥掉了 surfaceOp —— 增量
       // 会把它当成普通系统消息而**静默漏掉一次回撤**。宁可放弃。
@@ -310,6 +322,8 @@ function applyInternal(derived, batch, ctx) {
   let foldNodes = null
   const takeNodes = () => foldNodes ?? (foldNodes = state.foldNodes.slice())
   const markerFoldShadowed = new Map() // marker seq → fold 命中时的遮蔽节点数组；null = 折叠未命中（走凭据/数值回退）
+  const foldExpansionBudget = { used: Number.isSafeInteger(state.foldExpansionUsed) ? state.foldExpansionUsed : 0 }
+  const shadowExpansionBudget = { used: Number.isSafeInteger(state.shadowExpansionUsed) ? state.shadowExpansionUsed : 0 }
   for (const e of batch) {
     if (!e || typeof e.seq !== 'number' || !Number.isSafeInteger(e.seq)) continue
     const range = readReplaceOp(e)
@@ -317,20 +331,36 @@ function applyInternal(derived, batch, ctx) {
       const nodes = takeNodes()
       const startIdx = nodes.indexOf(range.startSeq)
       const endIdx = nodes.indexOf(range.endSeq)
+      // 反向区间与 foldSurfaceNodes 同步：先用读侧统一展开口径消费凭据（pair/去重/
+      // 单事件与全事件预算），再决定是否节点序切片/回退。
+      let credential = null
+      if (range.startSeq <= range.endSeq) {
+        try {
+          chargeForwardShadowRange(range.startSeq, range.endSeq, foldExpansionBudget)
+        } catch (error) {
+          throw new NotIncrementalError('marker replace span exceeds fold budget', { cause: error, details: { seq: e.seq } })
+        }
+      } else {
+        try {
+          credential = expandEditSourceSeqs(e.sourceEventSeqs, foldExpansionBudget)
+        } catch (error) {
+          throw new NotIncrementalError('marker sourceEventSeqs cannot be expanded', { cause: error, details: { seq: e.seq } })
+        }
+      }
       if (startIdx !== -1 && endIdx !== -1 && startIdx <= endIdx) {
         markerFoldShadowed.set(e.seq, nodes.slice(startIdx, endIdx + 1))
         nodes.splice(startIdx, endIdx - startIdx + 1, e.seq)
       } else {
         // 端点不在节点表上：与 foldSurfaceNodes 同款回退（forward 按数值剔除，
-        // reverse 按 sourceEventSeqs 剔除），绝不 throw。
+        // reverse 按展开后的 sourceEventSeqs 剔除），绝不 throw。
         if (range.startSeq <= range.endSeq) {
           const kept = nodes.filter(q => q < range.startSeq || q > range.endSeq)
           kept.push(e.seq)
           nodes.length = 0
           nodes.push(...kept)
         } else {
-          const src = Array.isArray(e.sourceEventSeqs) ? e.sourceEventSeqs : []
-          const removed = new Set(src.filter(q => Number.isSafeInteger(q)))
+          const removed = new Set()
+          for (const s of credential || []) if (s < e.seq) removed.add(s)
           const kept = nodes.filter(q => !removed.has(q))
           kept.push(e.seq)
           nodes.length = 0
@@ -344,47 +374,55 @@ function applyInternal(derived, batch, ctx) {
   }
   const batchCandidates = buildRestoreIndex(batch).candidates
   const candidates = batchCandidates.length ? state.candidates.concat(batchCandidates) : state.candidates
+  const batchAttr = computeShadowAttribution(batch, shadowExpansionBudget)
 
   // ── 6. 待恢复 seq 分组用的行序列 + 每个 marker 的待恢复 seq ──
   // 行按 seq 严格递增（见 buildState 的校验），分组用二分查行，不建 seq→row 索引表。
   const rowsForGrouping = derived.messages.concat(batchRows)
   const markerProgress = new Map(state.markers)
+  const oldMarkerRowSeqs = state.markerRowSeqs
+  const oldPassiveMarkerSeqs = state.passiveMarkerSeqs instanceof Set ? state.passiveMarkerSeqs : new Set()
   const newMarkers = []
+  const newPassiveSeqs = new Set()
   for (const e of batch) {
     if (!readReplaceOp(e)) continue
+    // edit marker 不是回撤/删除 marker：不得进入 markers/markerRowSeqs/newMarkers，
+    // 也不得获得 restoreComplete/pendingTurns/committed 补丁。
+    if (!looksLikeOwnMarker(e)) continue
+    // 0.80.19：listMessages 按 looksLikeOwnMarker 把行标成 marker=true，但全量派生
+    // 的 restoreProgressFromIndex 经过 isOwnMarkerEvent（message.source.kind 必须是
+    // system*）后返回 null，只写 restoreComplete=false/pendingTurns=[] 且保留
+    // listMessages 的 range {start,end}。增量必须同判，否则半合法 marker 会分歧。
+    if (!isOwnMarkerEvent(e)) {
+      newPassiveSeqs.add(e.seq)
+      continue
+    }
     const range = readReplaceOp(e)
-    let shadowedList = Array.isArray(markerFoldShadowed.get(e.seq)) ? markerFoldShadowed.get(e.seq) : null
-    if (!shadowedList) {
-      // markerShadowedSeqs 的第二/第三优先级：sourceEventSeqs 凭据 → 数值区间。
+    // 与 markerShadowedSeqs 同口径：遮蔽集优先，判定不了才退回数值区间；反向按
+    // sourceEventSeqs 读侧宽松展开（pair/去重/预算；畸形条目忽略）。
+    const foldShadowed = markerFoldShadowed.get(e.seq)
+    let match
+    if (Array.isArray(foldShadowed)) {
+      match = { kind: 'set', set: new Set(foldShadowed.filter(q => Number.isSafeInteger(q))) }
+    } else if (range.startSeq <= range.endSeq) {
+      if (range.endSeq - range.startSeq > MAX_SPAN) fail('marker range exceeds MAX_SPAN', { seq: e.seq })
+      match = { kind: 'range', lo: range.startSeq, hi: range.endSeq }
+    } else if (Array.isArray(e.sourceEventSeqs)) {
       let src = null
-      if (Array.isArray(e.sourceEventSeqs)) {
-        try {
-          src = expandSourceSeqs(e.sourceEventSeqs)
-        } catch (error) {
-          throw new NotIncrementalError('marker sourceEventSeqs cannot be expanded', { cause: error, details: { seq: e.seq } })
-        }
+      try {
+        src = expandEditSourceSeqs(e.sourceEventSeqs)
+      } catch (error) {
+        throw new NotIncrementalError('marker sourceEventSeqs cannot be expanded', { cause: error, details: { seq: e.seq } })
       }
-      if (src && src.length > 0) {
-        shadowedList = src.filter(q => q < e.seq)
-      } else if (range.startSeq <= range.endSeq) {
-        if (range.endSeq - range.startSeq > MAX_SPAN) fail('marker range exceeds MAX_SPAN', { seq: e.seq })
-        shadowedList = []
-        for (let q = range.startSeq; q <= range.endSeq; q += 1) shadowedList.push(q)
-      }
-    }
-    // restoreProgressFromIndex 的候选集口径：遮蔽集优先，判定不了才退回数值区间
-    // （反向区间在这里取 min..max —— 与 index 版实现保持一致，别改成 restoreProgress 的反向空集）。
-    let pending
-    if (shadowedList) {
-      const set = new Set(shadowedList.filter(q => Number.isSafeInteger(q)))
-      pending = candidates.filter(q => set.has(q))
+      const filtered = src.filter(q => q < e.seq)
+      match = filtered.length > 0 ? { kind: 'set', set: new Set(filtered) } : { kind: 'none' }
     } else {
-      const lo = Math.min(range.startSeq, range.endSeq)
-      const hi = Math.max(range.startSeq, range.endSeq)
-      pending = candidates.filter(q => q >= lo && q <= hi)
+      match = { kind: 'none' }
     }
+    // restoreProgressFromIndex 的候选集口径：反向无凭据视为未遮蔽任何东西（不猜 min..max）。
+    const pending = candidates.filter(q => markerMatchHas(match, q))
     newMarkers.push({ seq: e.seq, event: e, pending })
-    markerProgress.set(e.seq, { pending, legacy: false, discarded: false })
+    markerProgress.set(e.seq, { pending, legacy: false, discarded: false, restored: new Set(), match })
   }
 
   // ── 7. 批次 notice：只影响它引用的 marker（本批新增 marker 也覆盖）──
@@ -395,12 +433,15 @@ function applyInternal(derived, batch, ctx) {
     if (list) list.push(n)
     else noticesByMarker.set(n.restoresSeq, [n])
   }
+  const touchedOldMarkers = new Set()
+  let markersTouched = false
   for (const [markerSeq, list] of noticesByMarker) {
     const current = markerProgress.get(markerSeq)
     let legacy = current.legacy
     let discarded = current.discarded
     let pending = current.pending
-    let restored = null
+    const restored = current.restored instanceof Set ? new Set(current.restored) : new Set()
+    let restoredChanged = false
     for (const n of list) {
       // 全量口径（restoreProgressFromIndex）：discard 优先、缺 restoredSourceSeqs 判 legacy；
       // 两者都不往 restored 集里加，因此「已恢复」集合只会单调增长。
@@ -412,24 +453,51 @@ function applyInternal(derived, batch, ctx) {
         legacy = true
         continue
       }
-      if (n.restoredSeqs.length === 0) continue
-      if (!restored) restored = new Set()
-      for (const q of n.restoredSeqs) restored.add(q)
+      for (const q of n.restoredSeqs) {
+        if (!restored.has(q)) {
+          restored.add(q)
+          restoredChanged = true
+        }
+      }
     }
-    if (restored) pending = pending.filter(q => !restored.has(q))
-    markerProgress.set(markerSeq, { pending, legacy, discarded })
+    if (restoredChanged) pending = pending.filter(q => !restored.has(q))
+    if (legacy !== current.legacy || discarded !== current.discarded || restoredChanged) {
+      markerProgress.set(markerSeq, { pending, legacy, discarded, restored, match: current.match })
+      markersTouched = true
+      if (state.markers.has(markerSeq)) touchedOldMarkers.add(markerSeq)
+    }
+  }
+  // 7b. 新批次新增的可重放候选可能落在旧 marker 的正向数值回退区间里（端点不在
+  // 当时节点表上的损坏/伪造 marker，区间可伸向未来 seq）。全量派生的
+  // restoreProgressFromIndex 会把它算进旧 marker 的 pending，这里同步补上，
+  // 否则 pendingTurns/restoreComplete 与全量分歧（0.80.8 fuzz 回归）。
+  if (batchCandidates.length > 0) {
+    for (const [markerSeq, current] of Array.from(markerProgress.entries())) {
+      if (!state.markers.has(markerSeq)) continue // 本批新 marker 的 pending 已含本批候选
+      const extra = []
+      for (const q of batchCandidates) {
+        if (markerMatchHas(current.match, q) && !current.restored.has(q) && !current.pending.includes(q)) extra.push(q)
+      }
+      if (extra.length === 0) continue
+      const pending = current.pending.concat(extra).sort((a, b) => a - b)
+      markerProgress.set(markerSeq, { ...current, pending })
+      touchedOldMarkers.add(markerSeq)
+      markersTouched = true
+    }
   }
 
   // ── 8. 被新 marker 取代（superseded）的旧 marker ──
   // 判据同 supersededByMarker：后续 replace 的**节点序**遮蔽集包含该 marker 且 >1 个节点。
   const newMarkerSeqs = new Set(newMarkers.map(m => m.seq))
+  const newMarkerRowSeqs = new Set([...newMarkerSeqs, ...newPassiveSeqs])
   const supersededAdds = new Set()
-  for (const m of newMarkers) {
-    const shadowedList = markerFoldShadowed.get(m.seq)
+  for (const e of batch) {
+    if (!readReplaceOp(e)) continue
+    const shadowedList = markerFoldShadowed.get(e.seq)
     if (!Array.isArray(shadowedList) || shadowedList.length <= 1) continue
     for (const q of shadowedList) {
-      if (!Number.isSafeInteger(q) || q >= m.seq) continue
-      if (state.markerRowSeqs.has(q) || newMarkerSeqs.has(q)) supersededAdds.add(q)
+      if (!Number.isSafeInteger(q) || q >= e.seq) continue
+      if (oldMarkerRowSeqs.has(q) || oldPassiveMarkerSeqs.has(q) || newMarkerRowSeqs.has(q)) supersededAdds.add(q)
     }
   }
 
@@ -437,7 +505,7 @@ function applyInternal(derived, batch, ctx) {
   // 旧派生的 committed 已正确；批次里的真实输入只会把 seq 更小的未提交 marker 翻成 true。
   const committedAdds = new Set()
   if (maxRealUserSeq >= 0) {
-    for (const seq of state.markerRowSeqs) {
+    for (const seq of [...oldMarkerRowSeqs, ...oldPassiveMarkerSeqs]) {
       const row = findRowBySeq(derived.messages, seq)
       if (row && row.committed !== true && seq < maxRealUserSeq) committedAdds.add(seq)
     }
@@ -450,7 +518,7 @@ function applyInternal(derived, batch, ctx) {
     if (patch) Object.assign(patch, fields)
     else patches.set(seq, fields)
   }
-  for (const markerSeq of noticesByMarker.keys()) {
+  for (const markerSeq of new Set([...noticesByMarker.keys(), ...touchedOldMarkers])) {
     if (!state.markers.has(markerSeq)) continue
     const entry = markerProgress.get(markerSeq)
     addPatch(markerSeq, {
@@ -458,7 +526,9 @@ function applyInternal(derived, batch, ctx) {
       pendingTurns: groupPendingTurns(entry.pending, rowsForGrouping),
     })
   }
-  for (const seq of supersededAdds) if (state.markerRowSeqs.has(seq)) addPatch(seq, { superseded: true })
+  for (const seq of supersededAdds) {
+    if (oldMarkerRowSeqs.has(seq) || oldPassiveMarkerSeqs.has(seq)) addPatch(seq, { superseded: true })
+  }
   for (const seq of committedAdds) addPatch(seq, { committed: true })
   for (const m of newMarkers) {
     const row = batchRowBySeq.get(m.seq)
@@ -470,6 +540,16 @@ function applyInternal(derived, batch, ctx) {
     row.pendingTurns = groupPendingTurns(entry.pending, rowsForGrouping)
     row.committed = maxRealUserSeq > m.seq
     if (supersededAdds.has(m.seq)) row.superseded = true
+  }
+  for (const seq of newPassiveSeqs) {
+    const row = batchRowBySeq.get(seq)
+    if (!row) fail('passive marker event has no derived row', { seq })
+    // 全量 deriveFromEvents 对 restoreProgress=null 的 marker 行只写这两个字段；
+    // range 保持 listMessages 的 {start,end}（或 null），不改成 {startSeq,endSeq}。
+    row.restoreComplete = false
+    row.pendingTurns = []
+    row.committed = maxRealUserSeq > seq
+    if (supersededAdds.has(seq)) row.superseded = true
   }
 
   // ── 11. 组装新派生：messages / shadowed / turnEndSeq / sessionTitle ──
@@ -485,23 +565,21 @@ function applyInternal(derived, batch, ctx) {
   }
 
   let nextShadowed = derived.shadowed
-  {
-    let copy = null
-    for (const e of batch) {
-      const range = readReplaceOp(e)
-      if (!range) continue
-      if (!copy) copy = new Set(derived.shadowed)
-      if (range.startSeq > range.endSeq) {
-        // 反向区间（宿主 compaction checkpoint 的节点索引区间）：只认 sourceEventSeqs 凭据，
-        // 与 computeShadowed 的历史约定一致。
-        if (!Array.isArray(e.sourceEventSeqs)) continue
-        for (const s of e.sourceEventSeqs) if (Number.isInteger(s) && s >= 0 && s < e.seq) copy.add(s)
-        continue
-      }
-      if (range.endSeq - range.startSeq > MAX_SPAN) fail('surface replace span exceeds MAX_SPAN', { seq: e.seq })
-      for (let s = range.startSeq; s <= range.endSeq; s += 1) copy.add(s)
-    }
-    if (copy) nextShadowed = copy
+  if (batchAttr.shadowed.size > 0) {
+    nextShadowed = new Set(derived.shadowed)
+    for (const seq of batchAttr.shadowed) nextShadowed.add(seq)
+  }
+
+  let nextEditShadowed = derived.editShadowed
+  if (batchAttr.editShadowed.size > 0) {
+    nextEditShadowed = new Set(derived.editShadowed)
+    for (const seq of batchAttr.editShadowed) nextEditShadowed.add(seq)
+  }
+
+  let nextOwnShadowed = derived.ownShadowed
+  if (batchAttr.ownShadowed.size > 0) {
+    nextOwnShadowed = new Set(derived.ownShadowed)
+    for (const seq of batchAttr.ownShadowed) nextOwnShadowed.add(seq)
   }
 
   let nextTurnEndSeq = derived.turnEndSeq
@@ -523,6 +601,8 @@ function applyInternal(derived, batch, ctx) {
     header: derived.header,
     messages: nextMessages,
     shadowed: nextShadowed,
+    ownShadowed: nextOwnShadowed,
+    editShadowed: nextEditShadowed,
     turnEndSeq: nextTurnEndSeq,
     sessionTitle: title ?? null,
   }
@@ -547,8 +627,13 @@ function applyInternal(derived, batch, ctx) {
     syntheticTurns: finalSyntheticTurns,
     candidates,
     foldNodes: foldNodes ?? state.foldNodes,
-    markers: noticesByMarker.size > 0 || newMarkers.length > 0 ? markerProgress : state.markers,
-    markerRowSeqs: newMarkerSeqs.size ? new Set([...state.markerRowSeqs, ...newMarkerSeqs]) : state.markerRowSeqs,
+    foldExpansionUsed: foldExpansionBudget.used,
+    shadowExpansionUsed: shadowExpansionBudget.used,
+    markers: markersTouched || newMarkers.length > 0 ? markerProgress : state.markers,
+    markerRowSeqs: newMarkerSeqs.size ? new Set([...oldMarkerRowSeqs, ...newMarkerSeqs]) : oldMarkerRowSeqs,
+    passiveMarkerSeqs: newPassiveSeqs.size ? new Set([...oldPassiveMarkerSeqs, ...newPassiveSeqs]) : oldPassiveMarkerSeqs,
+    editShadowed: nextEditShadowed,
+    ownShadowed: nextOwnShadowed,
     title: title ?? null,
   })
   textsByDerived.set(out, nextTexts)
@@ -570,11 +655,15 @@ function buildState(derived, events) {
   if (!derived || typeof derived !== 'object') fail('derived must be an object')
   if (!Array.isArray(derived.messages)) fail('derived.messages must be an array')
   if (!(derived.shadowed instanceof Set)) fail('derived.shadowed must be a Set')
+  if (!(derived.ownShadowed instanceof Set)) fail('derived.ownShadowed must be a Set')
+  if (!(derived.editShadowed instanceof Set)) fail('derived.editShadowed must be a Set')
   if (!derived.turnEndSeq || typeof derived.turnEndSeq !== 'object') fail('derived.turnEndSeq must be an object')
   if (!Array.isArray(events)) fail('ctx.events must be the pre-batch event array')
   const index = buildRestoreIndex(events)
-  const shadowed = computeShadowed(events)
-  if (!sameSet(derived.shadowed, shadowed)) fail('derived.shadowed disagrees with ctx.events')
+  const attribution = computeShadowAttribution(events)
+  if (!sameSet(derived.shadowed, attribution.shadowed)) fail('derived.shadowed disagrees with ctx.events')
+  if (!sameSet(derived.editShadowed, attribution.editShadowed)) fail('derived.editShadowed disagrees with ctx.events')
+  if (!sameSet(derived.ownShadowed, attribution.ownShadowed)) fail('derived.ownShadowed disagrees with ctx.events')
   const bounds = turnBounds(events)
   const ends = {}
   for (const [turn, seq] of bounds.ends) ends[turn] = seq
@@ -621,10 +710,21 @@ function buildState(derived, events) {
   // 每个自有 marker 的进度必须与事件流逐项对上：complete / pendingTurns / range。
   const markers = new Map()
   const markerRowSeqs = new Set()
+  const passiveMarkerSeqs = new Set()
   for (const row of derived.messages) {
     if (!row || row.marker !== true) continue
     const seq = row.seq
     if (!Number.isSafeInteger(seq)) fail('marker row seq must be a safe integer', { seq })
+    const markerEventForIdentity = index.bySeq.get(seq)
+    if (markerEventForIdentity && !isOwnMarkerEvent(markerEventForIdentity)) {
+      // 半合法 marker（message.source 非 system*）：全量派生只给空恢复进度。
+      if (row.restoreComplete !== false) fail('passive marker restoreComplete disagrees with ctx.events', { seq })
+      if (!Array.isArray(row.pendingTurns) || row.pendingTurns.length !== 0) {
+        fail('passive marker pendingTurns disagrees with ctx.events', { seq })
+      }
+      passiveMarkerSeqs.add(seq)
+      continue
+    }
     const progress = restoreProgressFromIndex(index, seq)
     if (!progress) fail('marker row has no derivable restore progress', { seq })
     if ((row.restoreComplete === true) !== progress.complete) fail('derived restoreComplete disagrees with ctx.events', { seq })
@@ -635,9 +735,28 @@ function buildState(derived, events) {
     if (!range || !row.range || row.range.startSeq !== range.startSeq || row.range.endSeq !== range.endSeq) {
       fail('derived marker range disagrees with ctx.events', { seq })
     }
-    markers.set(seq, { pending: progress.pendingSeqs, legacy: progress.legacy, discarded: progress.discarded })
+    const markerEvent = index.bySeq.get(seq)
+    const match = markerMatchOf(markerEvent, index.fold)
+    const restored = new Set()
+    for (const n of index.noticesByMarker.get(seq) || []) {
+      if (n.data && n.data.discarded === true) continue
+      const seqs = n.data && Array.isArray(n.data.restoredSourceSeqs) ? n.data.restoredSourceSeqs : null
+      if (!seqs) continue
+      for (const q of seqs) if (Number.isSafeInteger(q)) restored.add(q)
+    }
+    markers.set(seq, {
+      pending: progress.pendingSeqs,
+      legacy: progress.legacy,
+      discarded: progress.discarded,
+      restored,
+      match,
+    })
     markerRowSeqs.add(seq)
   }
+  const foldUsed = index.fold && index.fold.expansionUsed
+  const shadowUsed = attribution.expansionUsed
+  if (!Number.isSafeInteger(foldUsed) || foldUsed < 0) fail('fold expansion budget state is invalid')
+  if (!Number.isSafeInteger(shadowUsed) || shadowUsed < 0) fail('shadow expansion budget state is invalid')
   return {
     maxSeq,
     maxTurn,
@@ -646,8 +765,13 @@ function buildState(derived, events) {
     syntheticTurns,
     candidates: index.candidates,
     foldNodes: index.fold.nodes,
+    foldExpansionUsed: foldUsed,
+    shadowExpansionUsed: shadowUsed,
     markers,
     markerRowSeqs,
+    passiveMarkerSeqs,
+    editShadowed: attribution.editShadowed,
+    ownShadowed: attribution.ownShadowed,
     title: title ?? null,
   }
 }
@@ -735,6 +859,49 @@ function findRowBySeq(messages, seq) {
     else high = mid - 1
   }
   return undefined
+}
+
+/**
+ * marker 的可重放候选判据（与 markerShadowedSeqs/restoreProgressFromIndex 同口径）。
+ * @param {{kind:'set',set:Set<number>}|{kind:'range',lo:number,hi:number}|{kind:'none'}} match 判据
+ * @param {number} seq 候选 seq
+ * @returns {boolean} 是否属于该 marker 的遮蔽集
+ */
+function markerMatchHas(match, seq) {
+  if (!match) return false
+  if (match.kind === 'set') return match.set.has(seq)
+  if (match.kind === 'range') return seq >= match.lo && seq <= match.hi
+  return false
+}
+
+/**
+ * 由 marker 事件与已折叠 surface 状态求候选判据（buildState 用）。
+ * @param {object} marker marker 事件
+ * @param {{shadowedByMarker?:Map<number,number[]>}|null} fold foldSurfaceNodes 结果
+ * @returns {{kind:string}} 判据
+ */
+function markerMatchOf(marker, fold) {
+  const range = readReplaceOp(marker)
+  if (!range) return { kind: 'none' }
+  const known = fold && fold.shadowedByMarker instanceof Map ? fold.shadowedByMarker.get(marker.seq) : null
+  if (Array.isArray(known)) {
+    return { kind: 'set', set: new Set(known.filter(q => Number.isSafeInteger(q))) }
+  }
+  if (range.startSeq <= range.endSeq) {
+    if (range.endSeq - range.startSeq > MAX_SPAN) return { kind: 'none' }
+    return { kind: 'range', lo: range.startSeq, hi: range.endSeq }
+  }
+  if (Array.isArray(marker.sourceEventSeqs)) {
+    let src = null
+    try {
+      src = expandEditSourceSeqs(marker.sourceEventSeqs)
+    } catch {
+      return { kind: 'none' }
+    }
+    const filtered = src.filter(q => q < marker.seq)
+    if (filtered.length > 0) return { kind: 'set', set: new Set(filtered) }
+  }
+  return { kind: 'none' }
 }
 
 /**

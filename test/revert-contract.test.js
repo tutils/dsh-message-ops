@@ -11,27 +11,61 @@
  */
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { zstdCompressSync, constants as zlibConstants } from 'node:zlib'
-import { createRequire } from 'node:module'
-import { join, dirname } from 'node:path'
-import { readFileSync } from 'node:fs'
+import { zstdCompressSync, zstdDecompressSync, constants as zlibConstants } from 'node:zlib'
+import { existsSync } from 'node:fs'
+import { findHost, loadHostModules } from './_host.js'
 
-// Optional local contract fixtures. CI does not ship sessionfix; these tests
-// are skipped there rather than hard-failing on a machine-specific path.
+// Optional local contract fixtures. CI does not ship sessionfix; without them the
+// same three-layer gate runs against the installed host validators (test/_host.js).
 const SEQ_IMPL = process.env.SESSIONFIX_SEQCORE ?? new URL('../../sessionfix/lib/seqcore.js', import.meta.url).href
 const GATE_IMPL = process.env.SESSIONFIX_V4GATE ?? new URL('../../sessionfix/lib/v4gate.mjs', import.meta.url).href
-let decodeFrames, parseRows, officialValidate
-try {
-  ({ decodeFrames, parseRows } = await import(SEQ_IMPL))
-  ;({ officialValidate } = await import(GATE_IMPL))
-} catch {
-  decodeFrames = parseRows = officialValidate = undefined
+let officialValidate
+if (process.env.SESSIONFIX_CONTRACT === '1') {
+  try {
+    await import(SEQ_IMPL)
+    ;({ officialValidate } = await import(GATE_IMPL))
+  } catch {
+    officialValidate = undefined
+  }
 }
-// 0.33.6：同一批契约已由 test/host-gate.test.js 用安装版宿主校验器覆盖（本机可跑、CI 不跳过）。
-// 这里保留为可选的 sessionfix 交叉校验夹具：没有该 checkout 时静默跳过。
-const contractSkip = process.env.SESSIONFIX_CONTRACT !== '1'
-  ? 'optional sessionfix cross-check; covered by test/host-gate.test.js (host validators)'
-  : (decodeFrames === undefined ? 'sessionfix contract fixtures not available' : false)
+// 0.33.6：没有 sessionfix 时改用安装版宿主的格式/运行时闸 + UI 层校验。
+if (!officialValidate) {
+  const HOST_INFO = findHost()
+  const HOST = HOST_INFO.root
+  const HOST_PRESENT = !!HOST && existsSync(`${HOST}/node_modules/@deepseek-ai/dsh-session/lib/index.js`)
+  if (HOST_PRESENT) {
+    const { sessionFormatCatalog, restoreReleasedV4Artifact, assertV4RowAdmission, KNOWN_SESSION_EVENT_TYPES, adoptSessionEvent } = await loadHostModules(HOST)
+    officialValidate = packed => {
+      try {
+        // Node 22.20 的 zstdDecompressSync 对多帧拼接只解首帧（Node 24 解全部）；
+        // pack() 保留帧边界，逐帧解后拼接，保持「header 单独一帧 + 事件帧」的宿主格式。
+        const raw = Array.isArray(packed.frames)
+          ? Buffer.concat(packed.frames.map(frame => zstdDecompressSync(frame)))
+          : zstdDecompressSync(packed)
+        const rows = raw.toString('utf8').split('\n').filter(line => line.length > 0).map(line => JSON.parse(line))
+        if (rows.length === 0) throw new Error('empty session log')
+        const [header, ...events] = rows
+        for (const row of events) assertV4RowAdmission(row, KNOWN_SESSION_EVENT_TYPES)
+        const restore = sessionFormatCatalog.createRestore(header, { recovery: 'strict', validation: 'transformed' })
+        for (const row of events) restore.decodeRow(row)
+        const artifact = restore.finish()
+        restoreReleasedV4Artifact(artifact, KNOWN_SESSION_EVENT_TYPES)
+        for (const event of artifact.events) {
+          adoptSessionEvent(event)
+          if (event.type === 'turn/end' && (!event.data || !event.data.reason || typeof event.data.reason.kind !== 'string')) {
+            throw new Error(`turn/end at seq ${event.seq} is missing data.reason.kind`)
+          }
+        }
+        return { ok: true, events: artifact.events.length }
+      } catch (error) {
+        return { ok: false, error: error && error.message ? error.message : String(error) }
+      }
+    }
+  }
+}
+const contractSkip = officialValidate
+  ? false
+  : 'host validators not found and sessionfix contract fixtures not available'
 import {
   planNoticeWindow, noticeWindowPreamble, noticeWindowPostamble,
   buildMarkerEvent, buildRestoreNoticeEvent, buildReplayEvent, planRestore, restoreProgress,
@@ -46,10 +80,15 @@ const compressFrame = (text) => zstdCompressSync(Buffer.from(text), {
 })
 
 /** 与宿主一致：header 单独一帧（帧 0 恰一行），事件后续帧承载。 */
-const pack = (events) => Buffer.concat([
-  compressFrame(JSON.stringify(HEADER) + '\n'),
-  compressFrame(events.map((e) => JSON.stringify(e)).join('\n') + '\n'),
-])
+const pack = (events) => {
+  const frames = [
+    compressFrame(JSON.stringify(HEADER) + '\n'),
+    compressFrame(events.map((e) => JSON.stringify(e)).join('\n') + '\n'),
+  ]
+  const packed = Buffer.concat(frames)
+  packed.frames = frames
+  return packed
+}
 
 /** 空闲会话骨架：turn 1 已闭合，turn 2 是合成的 notice 窗口 */
 function idleSessionBase() {

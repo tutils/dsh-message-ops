@@ -6,13 +6,14 @@
  * 下一次 GET 零读盘，且结果与全量重建逐字段等价。
  */
 import test from 'node:test'
+import { makeTempDir } from './_tmp.js'
 import assert from 'node:assert/strict'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { zstdCompressSync, constants } from 'node:zlib'
 
-process.env.DSH_HOME = fs.mkdtempSync(path.join(os.tmpdir(), 'mops-incr-adopt-'))
+process.env.DSH_HOME = makeTempDir('mops-incr-adopt-')
 
 const { encodeSessionFile } = await import('../src/session-file.js')
 const { _internals } = await import('../src/index.js')
@@ -88,10 +89,12 @@ test('写盘后：下一次 /messages 零读盘，且结果与全量重建一致
       total: x.total,
       visibleCount: x.visibleCount,
       shadowedCount: x.shadowedCount,
+      editShadowedCount: x.editShadowedCount,
+      hostShadowedCount: x.hostShadowedCount,
       markerCount: x.markerCount,
       frames: x.frames,
       session: x.session,
-      rows: x.messages.map(m => ({ seq: m.seq, visible: m.visible, shadowed: m.shadowed, marker: m.marker })),
+      rows: x.messages.map(m => ({ seq: m.seq, visible: m.visible, shadowed: m.shadowed, ownShadowed: m.ownShadowed, editShadowed: m.editShadowed, marker: m.marker })),
     })
     assert.deepEqual(strip({ ...afterWrite, messages: afterWrite.messages }), strip(full))
   } finally {
@@ -137,9 +140,11 @@ test('缓存陈旧时不接管（宿主在缓存之后又写过）：交给全�
     total: x.total,
     visibleCount: x.visibleCount,
     shadowedCount: x.shadowedCount,
+    editShadowedCount: x.editShadowedCount,
+    hostShadowedCount: x.hostShadowedCount,
     markerCount: x.markerCount,
     frames: x.frames,
-    rows: x.messages.map(m => [m.seq, m.visible, m.shadowed, m.marker, m.role, m.type]),
+    rows: x.messages.map(m => [m.seq, m.visible, m.shadowed, m.ownShadowed, m.editShadowed, m.marker, m.role, m.type]),
   })
   assert.deepEqual(strip(listed), strip(full), '陈旧缓存被误用会在这里暴露（与全量重建不等价）')
 })
@@ -170,9 +175,11 @@ test('连续两次写（revert→restore）后，缓存仍与全量重建等价'
     total: x.total,
     visibleCount: x.visibleCount,
     shadowedCount: x.shadowedCount,
+    editShadowedCount: x.editShadowedCount,
+    hostShadowedCount: x.hostShadowedCount,
     markerCount: x.markerCount,
     frames: x.frames,
-    rows: x.messages.map(m => [m.seq, m.visible, m.shadowed, m.marker, m.role, m.type, m.committed, m.restoreComplete, m.superseded]),
+    rows: x.messages.map(m => [m.seq, m.visible, m.shadowed, m.ownShadowed, m.editShadowed, m.marker, m.role, m.type, m.committed, m.restoreComplete, m.superseded]),
   })
   assert.deepEqual(strip(afterRestore), strip(full), '两次写后的增量结果必须等于全量重建')
   assert.ok(afterRestore.total > before.total, '恢复会追加副本行')
